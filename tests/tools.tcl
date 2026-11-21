@@ -156,4 +156,21 @@ dict unset ::featherweight::config provider_order
 dict unset ::featherweight::config provider_ignore
 dict unset ::featherweight::config provider_fallbacks
 
+puts "== the request's headers =="
+dict set ::featherweight::config api_key test-key
+dict set ::featherweight::config extra_headers {{x-opencode-session: foo}}
+set headers [::featherweight::request_header_options]
+ok "the fixed headers come first, the config's own last" {
+    expr {[lindex $headers end] eq {x-opencode-session: foo}
+        && [lindex $headers end-1] eq {--header}
+        && [lsearch -exact $headers {Authorization: Bearer test-key}] >= 0
+        && [lsearch -exact $headers {Content-Type: application/json}] >= 0
+        && [lsearch -exact $headers {X-OpenRouter-Title: Featherweight}] >= 0}
+}
+dict set ::featherweight::config extra_headers {}
+ok "with no extra headers, only the fixed three are sent" {
+    expr {[llength [::featherweight::request_header_options]] == 6}
+}
+dict set ::featherweight::config api_key {}
+
 test::finish

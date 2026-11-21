@@ -534,6 +534,12 @@ proc ::featherweight::init_config {} {
         error {provider_fallbacks must be true or false}
     }
 
+    # The headers the request adds beyond the fixed three, one "Name: value"
+    # each -- `x-opencode-session` for OpenCode Go, say.
+    if {[catch {llength [dict get $config extra_headers]}]} {
+        error {extra_headers must be a list of headers}
+    }
+
     # The current session must name a session file; anything else starts over
     # at the default session.
     if {![dict exists $config current_session]
@@ -2941,6 +2947,25 @@ proc ::featherweight::retry_pending {} {
 }
 
 
+# The --header pairs curl is started with: the three the harness always
+# sends, then whatever extra_headers adds, in the order written. Lifted out
+# of request_async so the path can be tested without sending anything.
+proc ::featherweight::request_header_options {} {
+    variable config
+
+    set options {}
+    foreach header [list \
+        "Authorization: Bearer [api_key]" \
+        {Content-Type: application/json} \
+        {X-OpenRouter-Title: Featherweight} \
+        {*}[dict get $config extra_headers] \
+    ] {
+        lappend options --header $header
+    }
+    return $options
+}
+
+
 # Send the request. Everything that builds it is inside the catch: an error
 # here stops the turn with a reason, never a silent wait. The response
 # arrives at request_readable.
@@ -2965,15 +2990,7 @@ proc ::featherweight::request_async {} {
     }
     debug_log request $payload
 
-    set header_options {}
-    foreach header [list \
-        "Authorization: Bearer [api_key]" \
-        {Content-Type: application/json} \
-        {X-OpenRouter-Title: Featherweight} \
-        {*}[dict get $config extra_headers] \
-    ] {
-        lappend header_options --header $header
-    }
+    set header_options [request_header_options]
 
     if {[catch {
         set ch [open |[list curl \

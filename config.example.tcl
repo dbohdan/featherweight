@@ -89,4 +89,6 @@
 ## The state
 
 # The model, context size, and session name are not in the config.
-# They are saved in `featherweight/state` automatically.
+# They are saved in `featherweight/state` automatically. Change them with
+# the slash commands `/model`, `/context-size` and `/session`; delete the
+# file to reset all three.

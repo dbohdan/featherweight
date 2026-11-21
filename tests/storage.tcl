@@ -156,11 +156,12 @@ write_config {set timeout 0}
 fails "a zero timeout is refused" {::featherweight::init_config}
 write_config {set font_size 3}
 fails "a font size too small to read is refused" {::featherweight::init_config}
-write_config {set provider_order {cohere}}
+write_config [list set extra_headers \{]
+fails "a header list that is not a list is refused" {::featherweight::init_config}
+write_config [list set provider_order \{]
 fails "a provider list that is not a list is refused" {
     # a bare word is a string, not a list, but llength would accept it --
     # the real refusal is a value that cannot be a list at all
-    set ::featherweight::config provider_order {[}
     ::featherweight::init_config
 }
 write_config {set provider_fallbacks maybe}
