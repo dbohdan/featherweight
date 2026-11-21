@@ -55,20 +55,34 @@ namespace eval ::featherweight {
     # the state elsewhere, set this or state_root, never as a side effect.
     variable project_root [pwd]
 
-    # Default configuration and state.
-    variable config [dict create \
+    # The configuration. Empty until init_config runs; everything else reads
+    # the settings through this dict.
+    variable config {}
+
+    # What -m and -s chose for this run. Neither config.tcl nor state is
+    # written for them, so these are recorded here and laid over both files
+    # every time they are read.
+    variable startup_overrides [dict create]
+
+    # Every setting, with its default. config.tcl overrides these -- except
+    # the three in state_keys, which only featherweight/state may set -- and
+    # a name added that is not here is an error. So this dict is both the
+    # fallback and the list of legal settings; state_keys below is what is
+    # config's no longer.
+    variable default_config [dict create \
+        api_key {} \
         debug true \
         \
-        api_key_env_var OPENROUTER_API_KEY \
         endpoint https://openrouter.ai/api/v1/chat/completions \
-        model xiaomi/mimo-v2.6-flash \
-        context_size 1048576 \
         retries 5 \
         timeout 300 \
         exec_timeout 60 \
         run_code_timeout 300 \
         font_size 10 \
         timestamp_format {%Y-%m-%d %H:%M:%S %z} \
+        provider_order {} \
+        provider_ignore {} \
+        provider_fallbacks true \
         system_prompt {You are an expert software developer working with a user on their code.
 The user will ask for changes to the code, or ask questions about it.
 If a request is ambiguous, ask clarifying questions before making changes.
@@ -77,8 +91,18 @@ You have tools for reading and editing files, running Tcl code, and learning abo
 Prefer read_file, write_file, and edit_file for file operations.
 Use run_code for other operations in the user's environment.} \
         \
+        context_size 1048576 \
         current_session default \
+        model xiaomi/mimo-v2.6-flash \
     ]
+
+    # The settings config.tcl may not set: the harness changes them while it
+    # runs, so they are state, not config. They live in featherweight/state,
+    # written by the slash commands that change them and safe to delete.
+    # The three are exactly what a /command mutates: /model, /context-size,
+    # /session. Their defaults still live in default_config above, so
+    # everything reads one dict.
+    variable state_keys {model context_size current_session}
 
     # The sessions this process has read from disk: name -> messages. A session
     # not in here has not been looked at yet; see load_session.
@@ -226,8 +250,19 @@ proc ::featherweight::state_dir {} {
 }
 
 
+# The configuration file: plain Tcl, evaluated in a safe interpreter by
+# load_config, never written by the harness. config.example.tcl in the source
+# directory documents it.
 proc ::featherweight::config_path {} {
-    return [file join [state_dir] config]
+    return [file join [state_dir] config.tcl]
+}
+
+
+# The state file: the state_keys, written by the harness while it runs. Data,
+# not code -- the name says so -- read by parsing, never evaluated, and
+# written only by save_state.
+proc ::featherweight::state_path {} {
+    return [file join [state_dir] state]
 }
 
 
@@ -280,48 +315,176 @@ proc ::featherweight::session_names {} {
 }
 
 
-# Read the configuration, filling in what an older file does not have, and
-# make sure the state it names exists: the directories, the current session.
-proc ::featherweight::init_config {} {
-    variable config
+# Evaluate config.tcl and return what it set, as a dict. The file is plain
+# Tcl run once in a safe interpreter: no exec, no exit, no package, file only
+# does path arithmetic -- no I/O at all -- and a copy of ::env, so
+# set api_key $::env(NAME) works. Every name the file sets must be one
+# default_config has; a name it does not have is a typo, refused by name.
+# Nothing here writes the file.
+proc ::featherweight::load_config {} {
+    variable default_config
+    variable state_keys
 
     set path [config_path]
-    if {[file exists $path]} {
-        if {[catch {::fileutil::cat -encoding utf-8 $path} loaded options]} {
-            error "could not load [list $path]: $loaded" {} [dict get $options -errorinfo]
-        }
-        if {[catch {dict size $loaded}]} {
-            error "configuration in [list $path] is not a Tcl dict"
-        }
-        set config $loaded
+    if {![file exists $path]} {
+        return [dict create]
+    }
+    if {[catch {::fileutil::cat -encoding utf-8 $path} text options]} {
+        error "could not read [list $path]: $text" {} [dict get $options -errorinfo]
     }
 
-    if {![dict exists $config context_size]} {
-        dict set config context_size 1048576
+    set child featherweight_config_child
+    catch {interp delete $child}
+    if {[catch {::safe::interpCreate $child}]} {
+        catch {package require tcl::safe}
+        ::safe::interpCreate $child
     }
+    try {
+        # exit and package are the two commands of a safe child that could
+        # still leave the config's world: exit ends the load mid-way, package
+        # reads code from disk (measured: package require http runs). The
+        # rest of ::safe's refusals -- open, exec, source, glob, load, cd --
+        # carry the load; a busy loop here hangs the start, which is on a par
+        # with a shell rc file. (interp limit time/commands would be the
+        # watchdog, but on 8.6.14 and 9.0.0 alike a time limit kills trivial
+        # evals at a few evals in whatever N is, and a commands limit never
+        # trips; measured, so neither is used.)
+        catch {interp alias $child exit {}}
+        interp hide $child package
+        interp eval $child [list array set ::env [array get ::env]]
+
+        set before [lsort [interp eval $child {info vars}]]
+        if {[catch {interp eval $child $text} message]} {
+            if {[regexp {can't read "::env\(([^)]*)\)": no such element} \
+                    $message -> name]} {
+                error "$path reads \$::env($name), which is not set"
+            }
+            error "$path: $message"
+        }
+        set loaded [dict create]
+        foreach name [lsort [interp eval $child {info vars}]] {
+            if {$name in $before} {
+                continue
+            }
+            if {$name in $state_keys} {
+                error "$path: $name is not a config setting; it lives in [state_path], set with [dict get {model /model context_size /context-size current_session /session} $name]"
+            }
+            if {![dict exists $default_config $name]} {
+                error "$path: unknown setting \"$name\""
+            }
+            dict set loaded $name [interp eval $child [list set $name]]
+        }
+        return $loaded
+    } finally {
+        catch {interp delete $child}
+    }
+}
+
+
+# Read featherweight/state: the state_keys, one per line as
+# [list state <key> <value>]. It is data, not code -- parsed, never
+# evaluated -- so none of config.tcl's sandbox applies to it. Anything else,
+# a malformed line or a name that is not one of the three, is an error
+# naming the line. What the caller does then differs from config on purpose:
+# config is refused whole because the user wrote it deliberately, state is
+# discarded with a warning because it is disposable -- deleting it is how it
+# resets.
+proc ::featherweight::load_state {} {
+    variable state_keys
+
+    set path [state_path]
+    if {![file exists $path]} {
+        return [dict create]
+    }
+    if {[catch {::fileutil::cat -encoding utf-8 $path} text options]} {
+        error "could not read [list $path]: $text" {} [dict get $options -errorinfo]
+    }
+    set loaded [dict create]
+    set number 0
+    foreach line [split $text \n] {
+        incr number
+        set line [string trim $line]
+        if {$line eq {} || [string index $line 0] eq {#}} {
+            continue
+        }
+        if {[catch {llength $line} words] || $words != 3
+                || [lindex $line 0] ne {state}} {
+            error "$path line $number: expected [list state <key> <value>], got: $line"
+        }
+        lassign $line _ key value
+        if {$key ni $state_keys} {
+            error "$path line $number: unknown state key \"$key\""
+        }
+        dict set loaded $key $value
+    }
+    return $loaded
+}
+
+
+# Save one state setting beside the ones already saved: read the file,
+# replace that key, write the file whole. Only the key a command names is
+# taken from the current config, so a run-only -m or -s choice cannot leak
+# into the file while some other command saves itself. Called by the three
+# slash commands and nothing else -- switch_session, -m/-s and replay stay
+# choices for the run by never reaching here.
+proc ::featherweight::save_state {key value} {
+    variable state_keys
+
+    set state [dict create]
+    catch {set state [load_state]}
+    dict set state $key $value
+
+    set text "# featherweight/state -- state, not config and not code.\n"
+    append text "# Written by the harness when /model, /session or\n"
+    append text "# /context-size changes one of these three; set them with\n"
+    append text "# those commands. Delete the file to reset them.\n"
+    foreach name $state_keys {
+        if {[dict exists $state $name]} {
+            append text [list state $name [dict get $state $name]] \n
+        }
+    }
+    write_text_file [state_path] $text
+}
+
+
+# Evaluate config.tcl over the defaults, then make sure the state it names
+# exists: the current session and the first message of an empty one.
+proc ::featherweight::init_config {} {
+    variable config
+    variable default_config
+    variable startup_overrides
+
+    # State sits over config.tcl: for the three keys only featherweight/
+    # state may set, the harness's own file beats the user's. A state file
+    # that cannot be read is discarded -- the reason goes to stderr -- and
+    # the defaults stand. A context_size state cannot make sense of is
+    # dropped the same way rather than refusing to start over it.
+    set state [dict create]
+    if {[catch {load_state} state]} {
+        ::puts stderr "warning: $state -- using the defaults"
+        set state [dict create]
+    }
+    if {[dict exists $state context_size]
+            && (![string is integer -strict [dict get $state context_size]]
+                || ([dict get $state context_size] != 0
+                    && [dict get $state context_size] < 4096))} {
+        ::puts stderr "warning: [state_path]: context_size [dict get $state context_size] is not 0 or at least 4096; using the default"
+        dict unset state context_size
+    }
+
+    set config [dict merge $default_config [load_config] $state $startup_overrides]
+
     set context_size [dict get $config context_size]
     if {![string is integer -strict $context_size]
             || ($context_size != 0 && $context_size < 4096)} {
         error {context_size must be 0 (off) or an integer of at least 4096 tokens}
     }
 
-    # Used as clock format expects; a default for configurations written
-    # before it existed.
-    if {![dict exists $config timestamp_format]} {
-        dict set config timestamp_format {%Y-%m-%d %H:%M:%S %z}
-    }
-
     # How often to send a request again when the network or the server drops
     # it, and how long one request may take.
-    if {![dict exists $config retries]} {
-        dict set config retries 5
-    }
     set retries [dict get $config retries]
     if {![string is integer -strict $retries] || $retries < 0} {
         error {retries must be an integer of at least 0}
-    }
-    if {![dict exists $config timeout]} {
-        dict set config timeout 300
     }
     set timeout [dict get $config timeout]
     if {![string is integer -strict $timeout] || $timeout < 1} {
@@ -330,9 +493,6 @@ proc ::featherweight::init_config {} {
 
     # How long one command the model runs may take before it is killed. In
     # seconds; the model can set it lower or higher for a single call.
-    if {![dict exists $config exec_timeout]} {
-        dict set config exec_timeout 60
-    }
     set exec_timeout [dict get $config exec_timeout]
     if {![string is integer -strict $exec_timeout] || $exec_timeout < 1} {
         error {exec_timeout must be an integer of at least 1 second}
@@ -342,46 +502,32 @@ proc ::featherweight::init_config {} {
     # How long one run_code call may take in all, code and commands
     # together, before it is stopped. In seconds. The model can ask for more
     # time for a single call with ::run_code::deadline.
-    if {![dict exists $config run_code_timeout]} {
-        dict set config run_code_timeout 300
-    }
     set run_code_timeout [dict get $config run_code_timeout]
     if {![string is integer -strict $run_code_timeout] || $run_code_timeout < 1} {
         error {run_code_timeout must be an integer of at least 1 second}
     }
 
     # The baseline font size, in points, for the conversation, the debug log,
-    # the labels and the input. 10 is the size Tk gives its fonts here.
-    if {![dict exists $config font_size]} {
-        dict set config font_size 10
-    }
+    # the labels and the input.
     set font_size [dict get $config font_size]
     if {![string is integer -strict $font_size] || $font_size < 6} {
         error {font_size must be an integer of at least 6}
     }
 
-    # OpenRouter's routing: which providers may serve the model (an order; one
-    # slug pins) and which may not (an ignore; everything else still chosen
-    # between). Slugs come from /api/v1/models/<model>/endpoints. The two
-    # compose -- prefer some, never use one -- but the same slug in both is a
-    # contradiction, caught here rather than at the first request.
-    # Fallbacks matter beside an order: false keeps the pin, true lets
-    # OpenRouter go elsewhere when the ordered providers have nothing.
-    foreach key {provider_order provider_ignore} {
-        if {![dict exists $config $key]} {
-            dict set config $key {}
-        }
-        if {[catch {llength [dict get $config $key]}]} {
-            error "$key must be a list of provider slugs"
-        }
+    # OpenRouter's routing: an order (one slug pins), an ignore, and whether
+    # OpenRouter may fall back from an order. The two lists compose, but the
+    # same slug in both is a contradiction, caught here rather than at the
+    # first request. Slugs come from /api/v1/models/<model>/endpoints.
+    if {[catch {llength [dict get $config provider_order]}]} {
+        error {provider_order must be a list of provider slugs}
+    }
+    if {[catch {llength [dict get $config provider_ignore]}]} {
+        error {provider_ignore must be a list of provider slugs}
     }
     foreach slug [dict get $config provider_order] {
         if {$slug in [dict get $config provider_ignore]} {
             error "$slug is in both provider_order and provider_ignore"
         }
-    }
-    if {![dict exists $config provider_fallbacks]} {
-        dict set config provider_fallbacks true
     }
     if {![string is boolean -strict [dict get $config provider_fallbacks]]} {
         error {provider_fallbacks must be true or false}
@@ -402,45 +548,26 @@ proc ::featherweight::init_config {} {
     if {[llength [current_messages]] == 0} {
         set_current_messages [list $system_message]
     }
-    save_config
 }
 
 
-# Write the configuration. Sessions are not part of it: each one is written to
-# its own file by save_session, so this file stays small however long the
-# conversations grow.
-proc ::featherweight::save_config {} {
-    variable config
-
-    set path [config_path]
-    set text {}
-    dict for {key value} $config {
-        append text [list $key $value] \n
-    }
-
-    if {[catch {write_text_file $path $text} error]} {
-        debug_log error "could not save [list $path]: $error"
-    }
-}
-
-
-proc ::featherweight::get_env {name {default %UNSET%}} {
-    if {![info exists ::env($name)]} {
-        if {$default ne {%UNSET%}} {
-            return $default
-        }
-
-        error "environment variable [list $name] unset"
-    }
-
-    return $::env($name)
-}
-
-
+# The key the request carries. config.tcl may set api_key directly -- the
+# usual way there being set api_key $::env(SOME_NAME), which keeps the key
+# itself out of the file -- and that wins. Otherwise the key comes from
+# OPENROUTER_API_KEY in the environment, which is how Featherweight worked
+# before it had a config file: exporting that one variable is still enough.
+# With neither, the request is refused here by name rather than sent empty.
 proc ::featherweight::api_key {} {
     variable config
 
-    return [get_env [dict get $config api_key_env_var]]
+    set key [dict get $config api_key]
+    if {$key ne {}} {
+        return $key
+    }
+    if {[info exists ::env(OPENROUTER_API_KEY)]} {
+        return $::env(OPENROUTER_API_KEY)
+    }
+    error {OPENROUTER_API_KEY is not set: export OPENROUTER_API_KEY, or set api_key in config.tcl}
 }
 
 
@@ -3661,7 +3788,9 @@ proc ::featherweight::refresh_session {} {
 }
 
 
-# Make another session the current one: load it, show it, save the choice.
+# Make another session the current one: load it and show it. It writes
+# nothing -- /session saves the choice with save_state, and -s and replay,
+# which share this proc, stay choices for the run.
 proc ::featherweight::switch_session name {
     variable config
     variable sessions
@@ -3684,7 +3813,6 @@ proc ::featherweight::switch_session name {
         save_session $name
     }
     dict set config current_session $name
-    save_config
     refresh_session
 }
 
@@ -3709,8 +3837,8 @@ proc ::featherweight::handle_slash_command text {
                 return 1
             }
             dict set config model $model
-            save_config
-            debug_log tool "model set to $model"
+            save_state model $model
+            debug_log tool "model set to $model (saved to state file)"
         }
         context-size {
             set value [string tolower [string trim $arguments]]
@@ -3730,7 +3858,7 @@ proc ::featherweight::handle_slash_command text {
                 set value 0
             }
             dict set config context_size $value
-            save_config
+            save_state context_size $value
             debug_log tool [context_report]
         }
         compact {
@@ -3767,7 +3895,8 @@ proc ::featherweight::handle_slash_command text {
                 debug_log error "could not switch session: $error"
                 return 1
             }
-            debug_log tool "switched to session $name"
+            save_state current_session $name
+            debug_log tool "switched to session $name (saved to state file)"
         }
         attach {
             set path [string trim $arguments]
@@ -4019,8 +4148,8 @@ proc ::featherweight::usage {} {
 
 With no arguments, the Tk interface starts.
 
-  -m, --model MODEL      start on this model, as /model would
-  -s, --session NAME     start on this session, as /session would
+  -m, --model MODEL      start on this model, for this run only
+  -s, --session NAME     start on this session, for this run only
 
 Script mode reads state and prints it. It never sends a request; loading
 the state creates missing files the way starting the interface does, and
@@ -4039,7 +4168,8 @@ only debug eval can change what is stored:
   debug session show <name> [--last n]
   debug session check
       List the stored sessions, print one, or validate every session
-      file and the configuration. check exits non-zero on a problem.
+      file, the configuration, and the state. check exits non-zero on
+      a problem.
   debug eval <tcl-code>
       Evaluate Tcl as the run_code tool would and print what it printed
       and what it returned, in the harness's own thread. This one can
@@ -4448,16 +4578,19 @@ proc ::featherweight::session_check {} {
     set problems 0
 
     set path [config_path]
-    if {![file exists $path]} {
-        ::puts stderr "config: $path does not exist"
-        incr problems
-    } elseif {[catch {
-        dict size [::fileutil::cat -encoding utf-8 $path]
-    } error]} {
+    if {[file exists $path] && [catch {load_config} error]} {
         ::puts stderr "config: $path: $error"
         incr problems
     } else {
         ::puts stdout "config: ok ($path)"
+    }
+
+    set path [state_path]
+    if {[catch {load_state} error]} {
+        ::puts stderr "state: $error"
+        incr problems
+    } else {
+        ::puts stdout "state: ok ($path)"
     }
 
     foreach name [session_names] {
@@ -4664,19 +4797,28 @@ proc ::featherweight::startup_options {argv} {
 }
 
 
-# Do what /model and /session do: set the model or the session, and keep the
-# choice for the next start.
+# Do what /model and /session do: set the model or the session -- but for
+# the run only: neither config.tcl nor state is written here, so the choice
+# is recorded as a run-only override that every later read of both files
+# keeps. /session saves to state; -s does not, and must not.
 proc ::featherweight::startup_configure {options} {
     variable config
+    variable startup_overrides
 
     if {[dict exists $options model]} {
         dict set config model [dict get $options model]
-        save_config
     }
     if {[dict exists $options session]} {
         if {[catch {switch_session [dict get $options session]} error]} {
             ::puts stderr "Error: $error"
             exit 1
+        }
+    }
+    # Remember what was chosen: -s selects a session by its name, which the
+    # config spells current_session.
+    foreach {option key} {model model session current_session} {
+        if {[dict exists $options $option]} {
+            dict set startup_overrides $key [dict get $config $key]
         }
     }
 }

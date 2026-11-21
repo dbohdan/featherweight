@@ -128,7 +128,7 @@ ok "a model's cd is the working directory's to make" {
 ok "the state directory stays where the harness started" {
     expr {[::featherweight::state_dir] eq $state
         && [::featherweight::session_path default] eq [file join $state sessions default]
-        && [::featherweight::config_path] eq [file join $state config]}
+        && [::featherweight::config_path] eq [file join $state config.tcl]}
 }
 cd $here
 

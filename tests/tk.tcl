@@ -301,10 +301,9 @@ check "detach with no argument clears them" \
 # number of retries. The endpoint is a dead port, so curl fails locally and
 # nothing leaves the machine.
 dict set ::featherweight::config endpoint http://127.0.0.1:1/
-dict set ::featherweight::config api_key_env_var TEST_API_KEY
+dict set ::featherweight::config api_key test-key
 dict set ::featherweight::config retries 2
 dict set ::featherweight::config timeout 5
-set ::env(TEST_API_KEY) test-key
 set dbg [dict get $::featherweight::W debug]
 ::featherweight::append_message [dict create role user content {hello}]
 set ::featherweight::retry_count 0

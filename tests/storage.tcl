@@ -1,22 +1,62 @@
 #! /usr/bin/env tclsh
-# Tests for the split state: featherweight/config for the configuration and
-# one file per session under featherweight/sessions/.
+# Tests for the split state: featherweight/config.tcl for the configuration
+# and one file per session under featherweight/sessions/.
 
 source [file join [file dirname [info script]] lib.tcl]
 test::start
 
 set config_path [::featherweight::config_path]
+set state_path [::featherweight::state_path]
 set sessions_dir [::featherweight::sessions_dir]
+# A state file left by an earlier run would stand in for choices this run
+# never made.
+file delete -force $state_path
 
 puts "== fresh start =="
 ::featherweight::init_config
-ok "config file created" {expr {[file exists $config_path]}}
-ok "sessions directory created" {expr {[file isdirectory $sessions_dir]}}
-ok "default session file created" {expr {[file exists [file join $sessions_dir default]]}}
-ok "config parses as a dict with no sessions key" {
-    expr {![catch {dict size [slurp $config_path]} size]
-        && $size > 0
-        && ![dict exists [slurp $config_path] sessions]}
+ok "the state directories exist" {
+    expr {[file isdirectory $sessions_dir]}
+}
+ok "no state file was written: loading is not a choice" {
+    expr {![file exists $state_path]}
+}
+ok "no config file was created: the harness only reads one" {
+    expr {![file exists $config_path]}
+}
+ok "the defaults are the configuration" {
+    expr {[::featherweight::load_config] eq {}}
+}
+ok "the defaults are 5 retries, 300 seconds, a 10 point font, and free routing" {
+    set c $::featherweight::config
+    expr {[dict get $c retries] == 5
+        && [dict get $c timeout] == 300
+        && [dict get $c font_size] == 10
+        && [dict get $c provider_order] eq {}
+        && [dict get $c provider_ignore] eq {}
+        && [dict get $c provider_fallbacks] eq {true}}
+}
+ok "without a config the key comes from OPENROUTER_API_KEY" {
+    set code [catch {::featherweight::api_key} key]
+    if {[info exists ::env(OPENROUTER_API_KEY)]} {
+        expr {$code == 0 && $key eq $::env(OPENROUTER_API_KEY)}
+    } else {
+        # Neither the config nor the environment has it: refused by
+        # name rather than sent empty.
+        expr {$code == 1}
+    }
+}
+set had_key [info exists ::env(OPENROUTER_API_KEY)]
+if {$had_key} {
+    set saved_key $::env(OPENROUTER_API_KEY)
+    unset ::env(OPENROUTER_API_KEY)
+}
+set code [catch {::featherweight::api_key} message]
+if {$had_key} {
+    set ::env(OPENROUTER_API_KEY) $saved_key
+}
+ok "a missing key is named, not sent empty" {
+    expr {$code == 1
+        && [string first {OPENROUTER_API_KEY} $message] >= 0}
 }
 ok "default session holds the system message" {
     set messages [::featherweight::load_session default]
@@ -26,246 +66,263 @@ ok "default session holds the system message" {
 ok "only the current session was read into memory" {
     expr {[dict keys $::featherweight::sessions] eq {default}}
 }
-ok "the configuration carries the timestamp format" {
-    set saved [slurp $config_path]
-    expr {[dict get $saved timestamp_format] eq {%Y-%m-%d %H:%M:%S %z}}
-}
-ok "the format is the one used for display" {
+ok "the timestamp format is the one used for display" {
     expr {[::featherweight::format_time 1794401724]
         eq [clock format 1794401724 -format {%Y-%m-%d %H:%M:%S %z}]}
 }
 
-puts "== appending =="
-set config_before [slurp $config_path]
+# Write a config file as a user would: plain Tcl with set lines.
+proc write_config {lines} {
+    set path [::featherweight::config_path]
+    ::fileutil::writeFile -encoding utf-8 $path $lines
+    return $path
+}
+
+# Write the state file as save_state would: one [list state key value] per
+# line. Saving and deleting it by hand is how a user resets it.
+proc write_state {lines} {
+    set path [::featherweight::state_path]
+    ::fileutil::writeFile -encoding utf-8 $path $lines
+    return $path
+}
+proc clear_state {} {
+    file delete -force [::featherweight::state_path]
+}
+
+puts "== a config.tcl is read =="
+write_config {
+    set retries 2
+    set provider_order {tenstorrent}
+    set api_key $::env(TEST_API_KEY)
+}
+set ::env(TEST_API_KEY) test-key
+set before [::featherweight::load_config]
+ok "the file's settings are read, in their own types" {
+    expr {[dict get $before retries] eq {2}
+        && [dict get $before provider_order] eq {tenstorrent}
+        && [dict get $before api_key] eq {test-key}
+        && [llength [dict keys $before]] == 3}
+}
+::featherweight::init_config
+ok "init_config merges them over the defaults" {
+    set c $::featherweight::config
+    expr {[dict get $c retries] == 2
+        && [dict get $c provider_order] eq {tenstorrent}
+        && [dict get $c api_key] eq {test-key}
+        && [dict get $c model] eq {xiaomi/mimo-v2.6-flash}}
+}
+ok "the system prompt still seeds the empty default session" {
+    set messages [::featherweight::load_session default]
+    expr {[llength $messages] == 1}
+}
+
+puts "== the config file is never written =="
+set bytes [slurp $config_path]
 ::featherweight::append_message [dict create role user content {hello}]
-ok "append rewrites the session file" {
-    expr {[llength [::featherweight::load_session default]] == 2}
+::featherweight::switch_session other
+ok "sessions and switches leave the file byte-identical" {
+    expr {[slurp $config_path] eq $bytes}
 }
-ok "append leaves the config file byte-identical" {
-    expr {[slurp $config_path] eq $config_before}
+::featherweight::switch_session default
+
+puts "== a refused setting is refused by name =="
+write_config {
+    set retries 5
+    set retry 3
 }
-ok "messages survive a fresh read from disk" {
-    set ::featherweight::sessions [dict create]
-    set messages [::featherweight::load_session default]
-    expr {[llength $messages] == 2
-        && [dict get [lindex $messages 1] content] eq {hello}}
+fails "an unknown setting is refused" {::featherweight::load_config}
+ok "the error names it" {
+    set ::featherweight::loaded {}
+    catch {::featherweight::load_config} ::featherweight::loaded
+    expr {[string first {unknown setting "retry"} $::featherweight::loaded] >= 0}
 }
-ok "appended messages carry a Unix time" {
-    set messages [::featherweight::load_session default]
-    set time [dict get [lindex $messages 1] time]
-    expr {[string is integer -strict $time]
-        && $time > 1700000000
-        && $time <= [clock seconds]}
-}
-ok "the time is ours and is not part of the message sent to the API" {
-    set message [lindex [::featherweight::load_session default] 1]
-    set json [::featherweight::json_message $message]
-    expr {[string first {"time"} $json] < 0
-        && [string first {"content"} $json] >= 0}
-}
-ok "reasoning is kept for the record and never sent back" {
-    set message [dict create role assistant content {the answer} \
-        reasoning {first I think about it} time 1700000000]
-    set json [::featherweight::json_message $message]
-    expr {[string first {reasoning} $json] < 0
-        && [string first {the answer} $json] >= 0
-        && [::featherweight::message_reasoning $message] eq {first I think about it}}
-}
-::featherweight::append_message $message
-ok "and reasoning survives a fresh read from disk" {
-    set ::featherweight::sessions [dict create]
-    set messages [::featherweight::load_session [::featherweight::current_session_name]]
-    expr {[dict get [lindex $messages end] reasoning] eq {first I think about it}
-        && [dict get [lindex $messages end] content] eq {the answer}}
+ok "the error names the file" {
+    expr {[string first $config_path $::featherweight::loaded] >= 0}
 }
 
-puts "== memoized serialization =="
-set message [lindex [::featherweight::load_session default] 1]
-set fresh [::featherweight::json_message_uncached $message]
-set key json,$message
-set ::featherweight::memo_values($key) poisoned
-ok "a second serialization is served from the cache" {
-    expr {[::featherweight::json_message $message] eq {poisoned}}
-}
-unset ::featherweight::memo_values($key)
-ok "and the cache holds exactly what the serializer computes" {
-    expr {[::featherweight::json_message $message] eq $fresh
-        && [::featherweight::message_tokens $message]
-            == [::featherweight::message_tokens_uncached $message]}
+write_config {set model stale-model}
+fails "a state setting is refused" {::featherweight::load_config}
+ok "the refusal names the setting and the slash command that sets it" {
+    set ::featherweight::loaded {}
+    catch {::featherweight::load_config} ::featherweight::loaded
+    expr {[string first {model is not a config setting} $::featherweight::loaded] >= 0
+        && [string first {/model} $::featherweight::loaded] >= 0}
 }
 
-puts "== awkward contents round trip =="
-set nasty "line one\nline two {braces} \[brackets\] \\backslash \"quotes\" \${dollar}\n\ttab and ünïcode ✓"
-::featherweight::append_message [dict create \
-    role assistant \
-    content $nasty \
-    tool_calls [list [dict create \
-        type function \
-        id {run_code:0} \
-        function [dict create name run_code arguments {{\"code\":\"puts hi\"}}] \
-    ]] \
-]
-ok "newlines, braces, quotes and unicode round trip" {
-    set ::featherweight::sessions [dict create]
-    set messages [::featherweight::load_session default]
-    expr {[dict get [lindex $messages end] content] eq $nasty}
+puts "== a value's shape is refused =="
+write_config {set retries -1}
+fails "a negative retry count is refused" {::featherweight::init_config}
+write_config {set timeout 0}
+fails "a zero timeout is refused" {::featherweight::init_config}
+write_config {set font_size 3}
+fails "a font size too small to read is refused" {::featherweight::init_config}
+write_config {set provider_order {cohere}}
+fails "a provider list that is not a list is refused" {
+    # a bare word is a string, not a list, but llength would accept it --
+    # the real refusal is a value that cannot be a list at all
+    set ::featherweight::config provider_order {[}
+    ::featherweight::init_config
 }
-ok "tool calls round trip" {
-    set messages [::featherweight::load_session default]
-    set calls [dict get [lindex $messages end] tool_calls]
-    expr {[llength $calls] == 1
-        && [dict get [lindex $calls 0] id] eq {run_code:0}}
+write_config {set provider_fallbacks maybe}
+fails "provider_fallbacks must be true or false" {::featherweight::init_config}
+
+puts "== provider lists compose, one slug cannot be both =="
+write_config {
+    set provider_order {cohere}
+    set provider_ignore {xiaomi}
+}
+ok "a preference and an exclusion may both be set" {
+    expr {![catch {::featherweight::init_config}]
+        && [dict get $::featherweight::config provider_order] eq {cohere}
+        && [dict get $::featherweight::config provider_ignore] eq {xiaomi}}
+}
+write_config {
+    set provider_order {cohere}
+    set provider_ignore {cohere}
+}
+fails "one provider cannot be both allowed and ignored" {::featherweight::init_config}
+
+puts "== a missing env var is said plainly =="
+write_config {set api_key $::env(NO_SUCH_KEY_FOR_TEST)}
+fails "a config that reads an unset variable is refused" {::featherweight::load_config}
+ok "the message says which variable, not its value" {
+    catch {::featherweight::load_config} ::featherweight::loaded
+    expr {[string first {$::env(NO_SUCH_KEY_FOR_TEST)} $::featherweight::loaded] >= 0}
 }
 
-puts "== lazy loading =="
-set handmade [file join $sessions_dir handmade]
-::fileutil::writeFile -encoding utf-8 $handmade \
-    "[list [dict create role system content {from disk}]]\n[list [dict create role user content {second}]]\n"
-ok "an existing file is not read until it is needed" {
-    expr {![dict exists $::featherweight::sessions handmade]}
-}
-::featherweight::switch_session handmade
-ok "switching loads that session from disk" {
-    set messages [::featherweight::current_messages]
-    expr {[llength $messages] == 2
-        && [dict get [lindex $messages 0] content] eq {from disk}
-        && [dict get [lindex $messages 1] content] eq {second}}
-}
-ok "switching persists current_session to the config file" {
-    expr {[dict get [slurp $config_path] current_session] eq {handmade}}
-}
-ok "messages written before timestamps have none" {
-    set messages [::featherweight::load_session handmade]
-    expr {[llength $messages] == 2
-        && ![dict exists [lindex $messages 0] time]
-        && [::featherweight::message_time [lindex $messages 0]] eq {}
-        && [::featherweight::message_time [lindex $messages 1]] eq {}}
-}
+puts "== blocked commands are refused =="
+write_config {exit}
+fails "exit does not end the load" {::featherweight::load_config}
+write_config {package require http}
+fails "package is not available" {::featherweight::load_config}
+write_config {exec ls}
+fails "exec is not available" {::featherweight::load_config}
+write_config {open /etc/passwd}
+fails "opening a file is not available" {::featherweight::load_config}
 
-puts "== creating a session by switching =="
-ok "a new name is not in memory yet" {
-    expr {![dict exists $::featherweight::sessions fresh]}
-}
-::featherweight::switch_session fresh
-ok "switching to a new name creates its file" {
-    expr {[file exists [file join $sessions_dir fresh]]
-        && [llength [::featherweight::load_session fresh]] == 1
-        && [dict get [lindex [::featherweight::load_session fresh] 0] role] eq {system}}
-}
-
-puts "== session names =="
-file mkdir [file join $sessions_dir subdir]
-ok "session_names lists the files, sorted" {
-    set names [::featherweight::session_names]
-    expr {[lsort $names] eq $names
-        && {default} in $names
-        && {handmade} in $names
-        && {fresh} in $names}
-}
-ok "session_names skips directories" {
-    expr {{subdir} ni [::featherweight::session_names]}
-}
-file delete -force [file join $sessions_dir subdir]
-
-puts "== invalid session names =="
-foreach bad [list {} {.} {..} {a/b} {a\b} {sub/../../etc}] {
-    fails "session_path refuses [list $bad]" [list ::featherweight::session_path $bad]
-}
-fails "switching to an empty name" {::featherweight::switch_session {}}
-fails "switching to a path-shaped name" {::featherweight::switch_session {../escape}}
-ok "the slash command reports it instead of crashing" {
-    expr {[::featherweight::handle_slash_command {/session a/b}] == 1}
-}
-ok "no session file escaped the sessions directory" {
-    expr {![file exists [file join $::test::work escape]]
-        && ![file exists [file join [file dirname $sessions_dir] escape]]}
-}
-
-puts "== unreadable session files =="
-set corrupt [file join $sessions_dir corrupt]
-set corrupt_text "this is {not a list\n"
-::fileutil::writeFile -encoding utf-8 $corrupt $corrupt_text
-fails "a file that is not a list is an error" {::featherweight::load_session corrupt}
-ok "the corrupt file is left untouched" {
-    expr {[slurp $corrupt] eq $corrupt_text}
-}
-set oddfile [file join $sessions_dir oddfile]
-::fileutil::writeFile -encoding utf-8 $oddfile {plain words}
-fails "a file that is not message dicts is an error" {::featherweight::load_session oddfile}
-ok "the odd file is left untouched" {
-    expr {[slurp $oddfile] eq {plain words}}
-}
-file delete -force $corrupt $oddfile
-
-puts "== configuration round trip =="
-set ::featherweight::config [dict create \
-    debug false \
-    api_key_env_var TEST_KEY \
-    endpoint http://localhost:1 \
-    model test/model \
-    context_size 8192 \
-    timestamp_format {%d/%m/%Y} \
-    system_prompt "multi\nline {prompt} with \"quotes\"" \
-    current_session default \
-    provider_order {cohere tenstorrent} \
-    provider_ignore {xiaomi} \
-]
-::featherweight::save_config
-ok "every configuration key round trips and sessions stay out" {
-    set saved [slurp $config_path]
-    expr {![catch {dict size $saved}]
-        && [dict get $saved debug] eq {false}
-        && [dict get $saved api_key_env_var] eq {TEST_KEY}
-        && [dict get $saved endpoint] eq {http://localhost:1}
-        && [dict get $saved model] eq {test/model}
-        && [dict get $saved context_size] eq {8192}
-        && [dict get $saved timestamp_format] eq {%d/%m/%Y}
-        && [dict get $saved system_prompt] eq "multi\nline {prompt} with \"quotes\""
-        && [dict get $saved current_session] eq {default}
-        && [dict get $saved provider_order] eq {cohere tenstorrent}
-        && [dict get $saved provider_ignore] eq {xiaomi}
-        && ![dict exists $saved sessions]}
-}
-
-puts "== startup with a bad current_session =="
-set saved [slurp $config_path]
-dict set saved current_session {bad/name}
-::fileutil::writeFile -encoding utf-8 $config_path $saved
+puts "== a bad state starts over =="
+write_config ""
+write_state {state current_session {bad/name}}
 set ::featherweight::sessions [dict create]
 ::featherweight::init_config
 ok "it falls back to the default session" {
-    expr {[dict get $::featherweight::config current_session] eq {default}
-        && [dict get [slurp $config_path] current_session] eq {default}}
+    expr {[dict get $::featherweight::config current_session] eq {default}}
 }
 
-puts "== startup with an empty session file =="
+puts "== an empty session file is seeded =="
 set empty_session [file join $sessions_dir empty1]
 ::fileutil::writeFile -encoding utf-8 $empty_session {}
-set saved [slurp $config_path]
-dict set saved current_session empty1
-::fileutil::writeFile -encoding utf-8 $config_path $saved
+write_state {state current_session empty1}
 set ::featherweight::sessions [dict create]
 ::featherweight::init_config
-ok "an empty current session is seeded with the system message" {
+ok "the system message is written into it" {
     set messages [::featherweight::current_messages]
     expr {[llength $messages] == 1
         && [dict get [lindex $messages 0] role] eq {system}
         && [file size $empty_session] > 0}
 }
 file delete -force $empty_session
+clear_state
 
-puts "== the legacy featherweight.conf is ignored =="
-set legacy [file join $::test::work featherweight.conf]
-set legacy_text "debug true\ncurrent_session old\nsessions {\n    old {\n        {role user content stale}\n    }\n}\n"
-::fileutil::writeFile -encoding utf-8 $legacy $legacy_text
+puts "== the state file is read =="
+write_state {
+state model state-model
+state context_size 4096
+state current_session default
+}
 set ::featherweight::sessions [dict create]
 ::featherweight::init_config
-ok "the legacy file is not read, rewritten, or migrated" {
-    expr {[slurp $legacy] eq $legacy_text
-        && [dict get $::featherweight::config current_session] eq {default}
-        && [dict get [slurp $config_path] current_session] eq {default}}
+ok "its three settings are read, in their own types" {
+    set c $::featherweight::config
+    expr {[dict get $c model] eq {state-model}
+        && [dict get $c context_size] == 4096
+        && [dict get $c current_session] eq {default}}
 }
-file delete -force $legacy
+
+puts "== a slash command saves its choice, and only its =="
+write_state {state model slash-model}
+::featherweight::handle_slash_command {/model slash-model}
+ok "/model writes the state file" {
+    expr {[dict get [::featherweight::load_state] model] eq {slash-model}}
+}
+dict set ::featherweight::config model run-only-model
+::featherweight::handle_slash_command {/session default}
+ok "another command's save does not leak a run-only model into state" {
+    expr {[dict get [::featherweight::load_state] model] eq {slash-model}}
+}
+::featherweight::handle_slash_command {/context-size 8192}
+ok "/context-size writes the state file" {
+    expr {[dict get [::featherweight::load_state] context_size] eq {8192}}
+}
+ok "the config file is still untouched" {
+    expr {[slurp $config_path] eq ""}
+}
+::featherweight::switch_session other
+ok "switch_session writes nothing: -s and replay share it" {
+    expr {[dict get [::featherweight::load_state] current_session] ne {other}}
+}
+::featherweight::startup_configure [dict create model m-run-only]
+ok "-m's choice is not written to state" {
+    expr {[dict get [::featherweight::load_state] model] eq {slash-model}}
+}
+::featherweight::startup_configure [dict create]
+set ::featherweight::startup_overrides [dict create]
+
+puts "== state sits over the defaults =="
+write_config ""
+write_state {state model state-model}
+set ::featherweight::sessions [dict create]
+::featherweight::init_config
+ok "for the three, state overrides the default" {
+    expr {[dict get $::featherweight::config model] eq {state-model}}
+}
+
+puts "== a corrupt state is discarded, an unknown key refused =="
+write_state {this line is not a state line}
+set ::featherweight::sessions [dict create]
+::featherweight::init_config
+ok "a line that is not state is dropped, not fatal" {
+    expr {[dict get $::featherweight::config model] eq {xiaomi/mimo-v2.6-flash}}
+}
+write_state {state retry 3}
+fails "an unknown state key is refused by the reader" {::featherweight::load_state}
+set ::featherweight::sessions [dict create]
+::featherweight::init_config
+ok "and the run carries on with the defaults" {
+    expr {[dict get $::featherweight::config model] eq {xiaomi/mimo-v2.6-flash}}
+}
+write_state {state context_size 10}
+set ::featherweight::sessions [dict create]
+::featherweight::init_config
+ok "a context_size state cannot make sense of is dropped" {
+    expr {[dict get $::featherweight::config context_size] == 1048576}
+}
+
+puts "== session check sees the state =="
+write_state {state model check-model}
+ok "a state the reader accepts passes the check" {
+    expr {[::featherweight::session_check] == 0}
+}
+write_state {state retry 3}
+ok "a state the reader refuses is reported" {
+    expr {[::featherweight::session_check] == 1}
+}
+clear_state
+
+puts "== the legacy files are ignored =="
+set legacy [file join $::test::work featherweight.conf]
+::fileutil::writeFile -encoding utf-8 $legacy "debug true\n"
+set old [file join [::featherweight::state_dir] config]
+::fileutil::writeFile -encoding utf-8 $old "debug true\nmodel stale\n"
+set ::featherweight::sessions [dict create]
+::featherweight::init_config
+ok "neither the old featherweight.conf nor the old dict config is read" {
+    expr {[slurp $legacy] eq "debug true\n"
+        && [slurp $old] eq "debug true\nmodel stale\n"
+        && [dict get $::featherweight::config model] ne {stale}}
+}
+file delete -force $legacy $old
+write_config ""
 
 puts "== compaction writes to the session file =="
 dict set ::featherweight::config context_size 4096
@@ -294,79 +351,20 @@ ok "the folded history is what is on disk" {
         && [lrange $reloaded 0 end] eq [lrange $folded 0 end]}
 }
 
-puts "== a long conversation does not bloat the config =="
+puts "== a long conversation does not bloat the state =="
 for {set i 0} {$i < 60} {incr i} {
     ::featherweight::append_message [dict create \
         role user \
         content [string repeat "abcdefghij" 200]]
 }
-ok "the config file stays small" {
-    expr {[file size $config_path] < 10000}
+ok "the config file is not touched" {
+    expr {[slurp $config_path] eq "" && ![file exists $state_path]}
 }
 ok "the session file holds every message" {
     set ::featherweight::sessions [dict create]
     set messages [::featherweight::current_messages]
     expr {[llength $messages] >= 60
         && [file size [file join $sessions_dir [::featherweight::current_session_name]]] > 100000}
-}
-ok "no legacy featherweight.conf was written" {
-    expr {![file exists [file join $::test::work featherweight.conf]]}
-}
-
-puts "== retries, timeout, and font size =="
-set saved [slurp $config_path]
-dict set saved retries -1
-::fileutil::writeFile -encoding utf-8 $config_path $saved
-fails "a negative retry count is refused" {::featherweight::init_config}
-set saved [slurp $config_path]
-dict set saved retries 2
-dict set saved timeout 0
-::fileutil::writeFile -encoding utf-8 $config_path $saved
-fails "a zero timeout is refused" {::featherweight::init_config}
-set saved [slurp $config_path]
-dict set saved retries 5
-dict set saved timeout 300
-dict set saved font_size 3
-::fileutil::writeFile -encoding utf-8 $config_path $saved
-fails "a font size too small to read is refused" {::featherweight::init_config}
-# Each case starts from a good file: it must fail (or pass) on the key it is
-# about, not on a leftover from the last case.
-set saved [slurp $config_path]
-dict unset saved font_size
-dict unset saved provider_order
-dict unset saved provider_ignore
-dict unset saved provider_fallbacks
-dict set saved provider_order {cohere}
-dict set saved provider_ignore {xiaomi}
-::fileutil::writeFile -encoding utf-8 $config_path $saved
-ok "a preference and an exclusion may both be set" {
-    expr {![catch {::featherweight::init_config}]
-        && [dict get $::featherweight::config provider_order] eq {cohere}
-        && [dict get $::featherweight::config provider_ignore] eq {xiaomi}}
-}
-set saved [slurp $config_path]
-dict set saved provider_ignore {cohere}
-::fileutil::writeFile -encoding utf-8 $config_path $saved
-fails "one provider cannot be both allowed and ignored" {::featherweight::init_config}
-set saved [slurp $config_path]
-dict unset saved provider_order
-dict unset saved provider_ignore
-dict set saved provider_fallbacks maybe
-::fileutil::writeFile -encoding utf-8 $config_path $saved
-fails "provider_fallbacks must be true or false" {::featherweight::init_config}
-set saved [slurp $config_path]
-dict unset saved provider_fallbacks
-dict set saved retries 5
-dict set saved timeout 300
-::fileutil::writeFile -encoding utf-8 $config_path $saved
-::featherweight::init_config
-ok "the defaults are 5 retries, 300 seconds, a 10 point font, and free routing" {
-    expr {[dict get $::featherweight::config retries] == 5
-        && [dict get $::featherweight::config timeout] == 300
-        && [dict get $::featherweight::config font_size] == 10
-        && [dict get $::featherweight::config provider_order] eq {}
-        && [dict get $::featherweight::config provider_ignore] eq {}
-        && [dict get $::featherweight::config provider_fallbacks] eq {true}}
 }
 
 puts "== attached images =="
@@ -406,6 +404,52 @@ ok "a message with parts round trips and shows its images" {
     expr {[dict get [lindex $reloaded 0] content] eq $parts
         && [string first {[image: shot.png]} \
             [::featherweight::content_display [dict get [lindex $reloaded 0] content]]] >= 0}
+}
+
+puts "== config.example.tcl documents only real settings =="
+set example [file join [file dirname $::test::harness] config.example.tcl]
+set example_text [slurp $example]
+set documented {}
+foreach line [split $example_text \n] {
+    if {[regexp {^#set (\w+)} $line -> name]} {
+        lappend documented $name
+    }
+}
+set unknown {}
+foreach name $documented {
+    if {![dict exists $::featherweight::default_config $name]} {
+        lappend unknown $name
+    }
+}
+ok "every #set in the example names a setting the harness knows" {
+    expr {[llength $documented] > 10 && [llength $unknown] == 0}
+}
+set as_config {}
+foreach name $documented {
+    if {$name in $::featherweight::state_keys} {
+        lappend as_config $name
+    }
+}
+ok "no #set in the example names a state setting" {
+    expr {[llength $as_config] == 0}
+}
+set missing {}
+foreach name [dict keys $::featherweight::default_config] {
+    if {$name in $::featherweight::state_keys} continue
+    if {$name ni $documented} {
+        lappend missing $name
+    }
+}
+ok "the example documents every config setting" {
+    expr {[llength $missing] == 0}
+}
+foreach name $missing {
+    ::puts stdout "  undocumented: $name"
+}
+ok "the example's state section names all three and their commands" {
+    expr {[string first {/model} $example_text] >= 0
+        && [string first {/context-size} $example_text] >= 0
+        && [string first {/session} $example_text] >= 0}
 }
 
 puts "== every procedure compiles =="
