@@ -91,6 +91,7 @@ You have tools for reading and editing files, running Tcl code, and learning abo
 Prefer read_file, write_file, and edit_file for file operations.
 Use run_code for other operations in the user's environment.} \
         \
+        extra_headers {} \
         context_size 1048576 \
         current_session default \
         model xiaomi/mimo-v2.6-flash \
@@ -2964,12 +2965,20 @@ proc ::featherweight::request_async {} {
     }
     debug_log request $payload
 
+    set header_options {}
+    foreach header [list \
+        "Authorization: Bearer [api_key]" \
+        {Content-Type: application/json} \
+        {X-OpenRouter-Title: Featherweight} \
+        {*}[dict get $config extra_headers] \
+    ] {
+        lappend header_options --header $header
+    }
+
     if {[catch {
         set ch [open |[list curl \
             --data-binary @- << $payload \
-            --header "Authorization: Bearer [api_key]" \
-            --header {Content-Type: application/json} \
-            --header {X-OpenRouter-Title: Featherweight} \
+            {*}$header_options \
             --referer https://dbohdan.com/featherweight \
             --request POST \
             --show-error \

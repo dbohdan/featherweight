@@ -32,6 +32,10 @@
 #set retries 5
 #set timeout 300
 
+# The headers in the curl request, like `x-opencode-session: foo` for
+# OpenCode Go.
+#set extra_headers {}
+
 ## OpenRouter routing
 
 # Prefer these providers for the model, in this order; one slug is a pin.
