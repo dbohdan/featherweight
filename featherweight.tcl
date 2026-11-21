@@ -47,7 +47,7 @@ package require sha256
 
 
 namespace eval ::featherweight {
-    variable version 0.1.2
+    variable version 0.2.0
 
     # Where the process started, and where its state lives. Recorded once:
     # [pwd] moves whenever the model's code or /eval runs cd -- threads share
@@ -358,6 +358,33 @@ proc ::featherweight::init_config {} {
     set font_size [dict get $config font_size]
     if {![string is integer -strict $font_size] || $font_size < 6} {
         error {font_size must be an integer of at least 6}
+    }
+
+    # OpenRouter's routing: which providers may serve the model (an order; one
+    # slug pins) and which may not (an ignore; everything else still chosen
+    # between). Slugs come from /api/v1/models/<model>/endpoints. The two
+    # compose -- prefer some, never use one -- but the same slug in both is a
+    # contradiction, caught here rather than at the first request.
+    # Fallbacks matter beside an order: false keeps the pin, true lets
+    # OpenRouter go elsewhere when the ordered providers have nothing.
+    foreach key {provider_order provider_ignore} {
+        if {![dict exists $config $key]} {
+            dict set config $key {}
+        }
+        if {[catch {llength [dict get $config $key]}]} {
+            error "$key must be a list of provider slugs"
+        }
+    }
+    foreach slug [dict get $config provider_order] {
+        if {$slug in [dict get $config provider_ignore]} {
+            error "$slug is in both provider_order and provider_ignore"
+        }
+    }
+    if {![dict exists $config provider_fallbacks]} {
+        dict set config provider_fallbacks true
+    }
+    if {![string is boolean -strict [dict get $config provider_fallbacks]]} {
+        error {provider_fallbacks must be true or false}
     }
 
     # The current session must name a session file; anything else starts over
@@ -1351,11 +1378,36 @@ proc ::featherweight::json_message_uncached message {
 
 
 # The whole request body: the model to answer, the conversation to answer
-# about, the tools it may call.
+# about, the tools it may call -- and, when the configuration names them, the
+# providers that may serve it. An order of one pins the request to a single
+# provider; an ignore keeps one out while the rest are still chosen between;
+# set together they compose. allow_fallbacks appears only when it is false,
+# since true is OpenRouter's other default.
 proc ::featherweight::json_payload {model json_tools messages} {
+    variable config
     set json_messages [lmap message $messages {
         ::featherweight::json_message $message
     }]
+
+    set provider {}
+    set order [dict get $config provider_order]
+    if {[llength $order]} {
+        lappend provider order [::json::write array {*}[lmap slug $order {
+            ::json::write string $slug
+        }]]
+        if {![string is true -strict [dict get $config provider_fallbacks]]} {
+            lappend provider allow_fallbacks false
+        }
+    }
+    set ignore [dict get $config provider_ignore]
+    if {[llength $ignore]} {
+        lappend provider ignore [::json::write array {*}[lmap slug $ignore {
+            ::json::write string $slug
+        }]]
+    }
+    if {[llength $provider]} {
+        set provider [list provider [::json::write object {*}$provider]]
+    }
 
     return [::json::write object \
         model [::json::write string $model] \
@@ -1363,6 +1415,7 @@ proc ::featherweight::json_payload {model json_tools messages} {
         reasoning [::json::write object effort [::json::write string low]] \
         tools [::json::write array {*}$json_tools] \
         tool_choice [::json::write string auto] \
+        {*}$provider
     ]
 }
 

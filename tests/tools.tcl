@@ -111,4 +111,49 @@ ok "the code, and the old label" {
 }
 
 catch {destroy .}
+puts "== provider routing in the payload =="
+# json::write pretty-prints with aligned colons, so match on the payload with
+# its whitespace squeezed out.
+proc flat payload {
+    regsub -all {\s+} $payload {} flat
+    return $flat
+}
+dict set ::featherweight::config provider_order {cohere}
+dict set ::featherweight::config provider_ignore {}
+dict set ::featherweight::config provider_fallbacks false
+set flat [flat [::featherweight::json_payload test/model {} {}]]
+ok "an order of one pins the request" {
+    expr {[string first {"order":["cohere"]} $flat] >= 0
+        && [string first {"allow_fallbacks":false} $flat] >= 0}
+}
+dict set ::featherweight::config provider_fallbacks true
+set flat [flat [::featherweight::json_payload test/model {} {}]]
+ok "with fallbacks allowed, only the order is sent" {
+    expr {[string first {"order":["cohere"]} $flat] >= 0
+        && [string first {allow_fallbacks} $flat] < 0}
+}
+dict set ::featherweight::config provider_order {}
+dict set ::featherweight::config provider_ignore {xiaomi}
+set flat [flat [::featherweight::json_payload test/model {} {}]]
+ok "an ignore keeps one provider out while the rest stay in" {
+    expr {[string first {"ignore":["xiaomi"]} $flat] >= 0
+        && [string first {allow_fallbacks} $flat] < 0}
+}
+dict set ::featherweight::config provider_order {cohere}
+set flat [flat [::featherweight::json_payload test/model {} {}]]
+ok "a preference and an exclusion are sent together" {
+    expr {[string first {"order":["cohere"]} $flat] >= 0
+        && [string first {"ignore":["xiaomi"]} $flat] >= 0}
+}
+dict set ::featherweight::config provider_order {}
+dict set ::featherweight::config provider_ignore {}
+set flat [flat [::featherweight::json_payload test/model {} {}]]
+ok "with neither, no provider object is sent" {
+    expr {[string first {provider} $flat] < 0
+        && [string first {"model":"test/model"} $flat] >= 0}
+}
+dict unset ::featherweight::config provider_order
+dict unset ::featherweight::config provider_ignore
+dict unset ::featherweight::config provider_fallbacks
+
 test::finish

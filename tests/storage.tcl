@@ -207,6 +207,8 @@ set ::featherweight::config [dict create \
     timestamp_format {%d/%m/%Y} \
     system_prompt "multi\nline {prompt} with \"quotes\"" \
     current_session default \
+    provider_order {cohere tenstorrent} \
+    provider_ignore {xiaomi} \
 ]
 ::featherweight::save_config
 ok "every configuration key round trips and sessions stay out" {
@@ -220,6 +222,8 @@ ok "every configuration key round trips and sessions stay out" {
         && [dict get $saved timestamp_format] eq {%d/%m/%Y}
         && [dict get $saved system_prompt] eq "multi\nline {prompt} with \"quotes\""
         && [dict get $saved current_session] eq {default}
+        && [dict get $saved provider_order] eq {cohere tenstorrent}
+        && [dict get $saved provider_ignore] eq {xiaomi}
         && ![dict exists $saved sessions]}
 }
 
@@ -325,16 +329,44 @@ dict set saved timeout 300
 dict set saved font_size 3
 ::fileutil::writeFile -encoding utf-8 $config_path $saved
 fails "a font size too small to read is refused" {::featherweight::init_config}
+# Each case starts from a good file: it must fail (or pass) on the key it is
+# about, not on a leftover from the last case.
 set saved [slurp $config_path]
+dict unset saved font_size
+dict unset saved provider_order
+dict unset saved provider_ignore
+dict unset saved provider_fallbacks
+dict set saved provider_order {cohere}
+dict set saved provider_ignore {xiaomi}
+::fileutil::writeFile -encoding utf-8 $config_path $saved
+ok "a preference and an exclusion may both be set" {
+    expr {![catch {::featherweight::init_config}]
+        && [dict get $::featherweight::config provider_order] eq {cohere}
+        && [dict get $::featherweight::config provider_ignore] eq {xiaomi}}
+}
+set saved [slurp $config_path]
+dict set saved provider_ignore {cohere}
+::fileutil::writeFile -encoding utf-8 $config_path $saved
+fails "one provider cannot be both allowed and ignored" {::featherweight::init_config}
+set saved [slurp $config_path]
+dict unset saved provider_order
+dict unset saved provider_ignore
+dict set saved provider_fallbacks maybe
+::fileutil::writeFile -encoding utf-8 $config_path $saved
+fails "provider_fallbacks must be true or false" {::featherweight::init_config}
+set saved [slurp $config_path]
+dict unset saved provider_fallbacks
 dict set saved retries 5
 dict set saved timeout 300
-dict unset saved font_size
 ::fileutil::writeFile -encoding utf-8 $config_path $saved
 ::featherweight::init_config
-ok "the defaults are 5 retries, 300 seconds, and a 10 point font" {
+ok "the defaults are 5 retries, 300 seconds, a 10 point font, and free routing" {
     expr {[dict get $::featherweight::config retries] == 5
         && [dict get $::featherweight::config timeout] == 300
-        && [dict get $::featherweight::config font_size] == 10}
+        && [dict get $::featherweight::config font_size] == 10
+        && [dict get $::featherweight::config provider_order] eq {}
+        && [dict get $::featherweight::config provider_ignore] eq {}
+        && [dict get $::featherweight::config provider_fallbacks] eq {true}}
 }
 
 puts "== attached images =="
