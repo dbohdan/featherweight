@@ -5,7 +5,7 @@
 #
 # Developed by D. Bohdan and language models:
 # GPT-6 Luna, DeepSeek V4.1 Flash 1017, Kimi K3.1 Pro, MiMo-V2.6-Flash,
-# MiMo-V2.6-Pro, and GPT-6.1 Terra.
+# MiMo-V2.6-Pro, GPT-6.1 Terra, Hy4 flash, GPT-6.2 Sol, and Claude Opus 5.5.
 #
 # Featherweight is an application that presents a chat window where you talk to
 # a language model. The application stores the conversation log, determines
