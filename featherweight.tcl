@@ -3291,12 +3291,38 @@ proc ::featherweight::content_display content {
 }
 
 
-# Whether a view already shows the end of its text: scrolled to the bottom,
-# or too short to scroll. New text is followed only while it does, so a
-# reader in the middle of a view is never pulled down, and each view
-# answers for itself -- the two are scrolled separately.
-proc ::featherweight::view_at_end {t} {
-    return [expr {[lindex [$t yview] 1] >= 1.0}]
+# Whether a view already shows its end, or is close enough that new text
+# should pull it along: at most one screenful of display rows below the
+# viewport. Asked before the insert, because the arriving text is what
+# would push the view away from the end. Rows, not lines -- a line wraps
+# to several and a folded one to none -- and each view answers for
+# itself, so a reader in the middle is still left alone.
+#
+# The screen is the rows the viewport touches, read from the widget's own
+# geometry: the distance between its top row's box and its bottom row's
+# box, a whole number of rows however the pane was sized. The end is
+# reached by advancing that many display lines from the bottom index --
+# the same rows a count would report, without the count: counting walks
+# every line below the viewport, and with a folded body in the range (a
+# debug entry megabytes long) that is seconds on a path that runs on
+# every arrival. The advance walks the same lines in milliseconds, and
+# the walk is bounded: below the last 100000 lines there is always more
+# than a screen left, so those are far without asking.
+proc ::featherweight::view_on_last_screen {t} {
+    lassign [$t yview] _ last
+    if {$last >= 1.0} { return 1 }
+    set h [winfo height $t]
+    if {$h <= 1} { return 0 }
+    set bottom [$t index "@0,[expr {$h - 1}]"]
+    scan [$t index end-1c] %d last_line
+    scan $bottom %d bottom_line
+    if {$last_line - $bottom_line > 100000} { return 0 }
+    set first [$t bbox "@0,0"]
+    set lowest [$t bbox "@0,[expr {$h - 1}]"]
+    if {$first eq {} || $lowest eq {}} { return 1 }
+    set screen [expr {([lindex $lowest 1] - [lindex $first 1]) / [lindex $first 3] + 1}]
+    scan [$t index "$bottom + $screen displaylines"] %d reach
+    return [expr {$reach >= $last_line}]
 }
 
 
@@ -3318,7 +3344,7 @@ proc ::featherweight::ui_append {tag text} {
     set t [dict get $W chat]
     # Asked before the insert: the arriving text is what would push the
     # view away from the end.
-    set follow [view_at_end $t]
+    set follow [view_on_last_screen $t]
     $t configure -state normal
     $t insert end $text $tag
     $t configure -state disabled
@@ -3607,7 +3633,7 @@ proc ::featherweight::debug_log {category text {label {}}} {
         set w [dict get $W debug]
         # As in ui_append: whether to follow is asked before the insert,
         # and only for this view.
-        set follow [view_at_end $w]
+        set follow [view_on_last_screen $w]
         $w configure -state normal
         if {$category in {request response} || $label ne {}} {
             # Something long: show the header and fold the body away the way

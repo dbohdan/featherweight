@@ -428,6 +428,65 @@ check "each view follows its own end, not the other's" \
     {[lindex [$chat yview] 1] < 1.0
         && [lindex [$dbg yview] 1] == 1.0}
 
+# The last screenful pulls along, not only the very end: one line above
+# the end used to need a manual scroll. The distances stay clear of the
+# exact page edge, where whether the bottom row is touched decides it.
+$chat yview moveto 1.0
+$chat yview scroll -1 units
+set one_up [lindex [$chat yview] 1]
+::featherweight::ui_append user {arrived one line above the end}
+check "a message arriving one line above the end pulls the view along" \
+    {$one_up < 1.0 && [lindex [$chat yview] 1] == 1.0}
+
+$dbg yview moveto 1.0
+$dbg yview scroll -1 units
+set dbg_one_up [lindex [$dbg yview] 1]
+::featherweight::debug_log debug {arrived one line above the end of the log}
+check "the debug log pulls along one line above its end too" \
+    {$dbg_one_up < 1.0 && [lindex [$dbg yview] 1] == 1.0}
+
+$chat yview moveto 1.0
+$chat yview scroll -25 units
+::featherweight::ui_append user {arrived past the last screenful}
+check "a message arriving past the last screenful leaves the view alone" \
+    {[lindex [$chat yview] 1] < 1.0}
+
+# The predicate on a widget of its own, where the two rules that sound
+# alike part company. A folded body between the viewport and the end
+# leaves many lines below but few rows: counting the lines would say the
+# end is far away and refuse to follow -- the fold note's own Thinking
+# blocks leave exactly this shape.
+text .followprobe -width 40 -height 6
+place .followprobe -x 4 -y 4
+set probe {}
+for {set i 0} {$i < 61} {incr i} { append probe "L$i\n" }
+.followprobe insert end $probe
+.followprobe tag configure folded -elide 1
+.followprobe tag add folded 8.0 58.0
+update
+.followprobe yview moveto 0.0
+check "a folded body below the viewport does not hide the end" \
+    {[::featherweight::view_on_last_screen .followprobe] == 1}
+.followprobe tag remove folded 8.0 58.0
+check "the same view without the fold is far above the end" \
+    {[::featherweight::view_on_last_screen .followprobe] == 0}
+.followprobe yview moveto 1.0
+check "at the end it follows" \
+    {[::featherweight::view_on_last_screen .followprobe] == 1}
+destroy .followprobe
+
+# The bound: more than 100000 lines below is far without walking them.
+text .farprobe -width 40 -height 6
+place .farprobe -x 4 -y 4
+set far {}
+for {set i 0} {$i < 100010} {incr i} { append far "L$i\n" }
+.farprobe insert end $far
+update
+.farprobe yview moveto 0.0
+check "more than 100000 lines below the end is far" \
+    {[::featherweight::view_on_last_screen .farprobe] == 0}
+destroy .farprobe
+
 catch {destroy .}
 
 test::finish
