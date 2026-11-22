@@ -344,6 +344,44 @@ unset -nocomplain ::featherweight::request_channels($xp_channel)
 check "a response without an exit code retries when no HTTP status came" \
     {$xp_retries == 1 && $xp_busy == 1}
 
+# New text is followed only when the view already shows its end: a reader in
+# the middle keeps their place, and the conversation and the debug log
+# answer for themselves. debug_log gates on the config's debug flag.
+dict set ::featherweight::config debug true
+for {set i 0} {$i < 60} {incr i} {
+    ::featherweight::ui_append user "line $i\n"
+}
+update
+$chat yview moveto 0.0
+::featherweight::start_at_end
+check "the conversation can be started at its end" \
+    {[lindex [$chat yview] 1] == 1.0}
+$chat yview moveto 0.0
+::featherweight::ui_append user {arrived while reading}
+check "a message arriving while the conversation is read leaves the view alone" \
+    {[lindex [$chat yview] 0] == 0.0
+        && [lindex [$chat yview] 1] < 1.0}
+$chat yview moveto 1.0
+::featherweight::ui_append user {arrived at the bottom}
+check "a message arriving at the bottom keeps the reader at the bottom" \
+    {[lindex [$chat yview] 1] == 1.0}
+for {set i 0} {$i < 40} {incr i} {
+    ::featherweight::debug_log debug "log line $i"
+}
+update
+$dbg yview moveto 0.0
+::featherweight::debug_log debug {arrived while reading the log}
+check "the debug log read in the middle stays put" \
+    {[lindex [$dbg yview] 0] == 0.0
+        && [lindex [$dbg yview] 1] < 1.0}
+$chat yview moveto 0.0
+$dbg yview moveto 1.0
+::featherweight::ui_append user {one more}
+::featherweight::debug_log debug {one more}
+check "each view follows its own end, not the other's" \
+    {[lindex [$chat yview] 1] < 1.0
+        && [lindex [$dbg yview] 1] == 1.0}
+
 catch {destroy .}
 
 test::finish

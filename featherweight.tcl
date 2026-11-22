@@ -3239,14 +3239,40 @@ proc ::featherweight::content_display content {
 
 
 # Put text in the conversation, in the style of one of its tags.
+# Whether a view already shows the end of its text: scrolled to the bottom,
+# or too short to scroll. New text is followed only while it does, so a
+# reader in the middle of a view is never pulled down, and each view
+# answers for itself -- the two are scrolled separately.
+proc ::featherweight::view_at_end {t} {
+    return [expr {[lindex [$t yview] 1] >= 1.0}]
+}
+
+
+# What the conversation does at start: land at the end of the session, once
+# the window has real geometry. The replay runs before the first layout, so
+# its appends judge a pane a pixel tall and cannot scroll it anywhere --
+# this is the one scroll, after the one update.
+proc ::featherweight::start_at_end {} {
+    variable W
+    if {![dict exists $W chat]} { return }
+    update
+    [dict get $W chat] see end
+}
+
+
 proc ::featherweight::ui_append {tag text} {
     variable W
     if {![dict exists $W chat]} { return }
     set t [dict get $W chat]
+    # Asked before the insert: the arriving text is what would push the
+    # view away from the end.
+    set follow [view_at_end $t]
     $t configure -state normal
     $t insert end $text $tag
     $t configure -state disabled
-    $t see end
+    if {$follow} {
+        $t see end
+    }
 }
 
 
@@ -3526,6 +3552,9 @@ proc ::featherweight::debug_log {category text {label {}}} {
     set ts [format_time [clock seconds]]
     if {[dict exists $W debug]} {
         set w [dict get $W debug]
+        # As in ui_append: whether to follow is asked before the insert,
+        # and only for this view.
+        set follow [view_at_end $w]
         $w configure -state normal
         if {$category in {request response} || $label ne {}} {
             # Something long: show the header and fold the body away the way
@@ -3565,7 +3594,9 @@ proc ::featherweight::debug_log {category text {label {}}} {
             $w insert end "$ts ($category) $text\n" [list "cat_$category"]
         }
         $w configure -state disabled
-        $w see end
+        if {$follow} {
+            $w see end
+        }
         return
     }
     if {[catch {
@@ -4941,6 +4972,9 @@ proc ::featherweight::main {argv0 argv} {
     replay_messages
     debug_log tool "model: [dict get $config model]"
     debug_log tool "endpoint: [dict get $config endpoint]"
+    # The pane has its real size only now; what the replay appended judged
+    # a view a pixel tall.
+    start_at_end
 
     vwait ::featherweight::done
     catch {destroy .}
