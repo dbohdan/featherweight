@@ -124,6 +124,47 @@ ok "a search needs a pattern or an id" {
         [recall [dict create]]] == 0}
 }
 
+puts "== what a result is worth as fact =="
+set out [recall [dict create pattern zirconium]]
+ok "a search with hits says it is history, not current state" {
+    expr {[string first {recall shows what was said; for what is true now, check the files} $out] >= 0}
+}
+ok "an opened message says it too" {
+    expr {[string first {for what is true now, check the files} \
+        [recall [dict create id $hit_id]]] >= 0}
+}
+ok "no matches tells why a query that looks right finds nothing" {
+    expr {[string first {A query is ANDed: words in different messages never match together} \
+        [recall [dict create pattern kwantumzest]]] >= 0}
+}
+ok "a message that cannot be opened gets no reminder" {
+    expr {[string first {for what is true now} \
+        [recall [dict create id t99.99]]] < 0}
+}
+
+puts "== a long line is clipped at word boundaries =="
+set long [string repeat {abcdef } 200]
+set marked [string replace $long 499 499 \u0001]
+set clip [::featherweight::recall_clip $marked]
+set visible [string trim $clip \u2026]
+ok "the clip starts at a word start and ends at a word end" {
+    expr {[string index $visible 0] eq {a}
+        && [string index $visible end] eq {f}
+        && [string first \u0001 $clip] < 0}
+}
+ok "both cut edges say they were cut" {
+    expr {[string index $clip 0] eq "\u2026"
+        && [string index $clip end] eq "\u2026"}
+}
+ok "the clip is about 600 characters, not more" {
+    expr {[string length $clip] <= 602}
+}
+ok "a line that fits in 600 is returned whole" {
+    set short [::featherweight::recall_clip [string repeat {x} 500]]
+    expr {[string length $short] == 500
+        && [string first \u2026 $short] < 0}
+}
+
 puts "== another session can be named =="
 ::featherweight::switch_session other
 ::featherweight::append_message [dict create role user content {something about xenolith}]

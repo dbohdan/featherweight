@@ -1109,8 +1109,23 @@ proc ::featherweight::user_texts messages {
 }
 
 
+# Where this project keeps its instructions for the model, when it keeps
+# any: AGENTS.md by the project root, nothing when there is none. The note
+# points rather than quotes -- what belongs in the instructions is the
+# project's to write, and it is where our own LOG.md handoff is named.
+proc ::featherweight::agents_note {} {
+    variable project_root
+    set path [file normalize [file join $project_root AGENTS.md]]
+    if {![file exists $path]} {
+        return {}
+    }
+    return "The project's agent instructions are in $path. Read them before you decide you lack context; they can point to the files that catch you up."
+}
+
+
 # The note that stands in for the turns a fold drops: what the user said in
-# them, quoted word for word, and where the rest of them went.
+# them, quoted word for word, where the rest of them went, and -- when the
+# project has any -- its own instructions to fall back on.
 proc ::featherweight::roll_note texts {
     set text {Earlier turns of this session were dropped to keep it inside the context window. What the user said in them is quoted below, word for word, oldest first; the rest of those turns is in the session record.}
     foreach message $texts {
@@ -1121,6 +1136,10 @@ proc ::featherweight::roll_note texts {
     # nearest the turn that needs it. Without it models answer "I don't know"
     # with the answer one search away.
     append text "\n\nThe rest of those turns, including your own replies and the output of every tool call, is kept in the session record, and the recall tool searches it. When a question concerns something said, read or worked out in those turns, search the record before deciding you don't know; file contents and command output need from=\"all\". Re-read a file only when its current contents are what you need."
+    set agents [agents_note]
+    if {$agents ne {}} {
+        append text "\n\n$agents"
+    }
     return [harness_note $text]
 }
 
@@ -2483,25 +2502,43 @@ proc ::featherweight::recall_in_scope {entry from} {
 
 # A message's line, shortened around the query's first mark: a minified file
 # or a long JSON line would otherwise be the whole result.
+# One long line, clipped to keep the match and the words whole: about 600
+# characters from just before the mark, cut at spaces. A line that fits in
+# 600 is returned as it is.
 proc ::featherweight::recall_clip {line} {
-    if {[string length $line] <= 300} {
+    set length [string length $line]
+    if {$length <= 600} {
         return [string map [list \u0001 {} \u0002 {}] $line]
     }
     set at [string first \u0001 $line]
     set from 0
-    if {$at > 100} {
-        set from [expr {$at - 100}]
+    if {$at > 150} {
+        set from [expr {$at - 150}]
     }
-    set to [expr {$from + 300}]
-    if {$to > [string length $line]} {
-        set to [string length $line]
+    set to [expr {$from + 600}]
+    if {$to > $length} {
+        set to $length
     }
-    set line [string range $line $from $to]
-    set out [string map [list \u0001 {} \u0002 {}] $line]
+    # Cut at spaces: a half word at an edge reads as a different word. When
+    # there is no space in reach -- a URL, a hash, one long token -- the raw
+    # cut stands.
+    if {$from > 0} {
+        set space [string first " " [string range $line $from end]]
+        if {$space >= 0 && $space <= 80} {
+            incr from [expr {$space + 1}]
+        }
+    }
+    if {$to < $length} {
+        set space [string last " " [string range $line 0 [expr {$to - 1}]]]
+        if {$space > $from && $to - $space <= 81} {
+            set to [expr {$space - 1}]
+        }
+    }
+    set out [string map [list \u0001 {} \u0002 {}] [string range $line $from $to]]
     if {$from > 0} {
         set out "\u2026$out"
     }
-    if {$to < [string length $line]} {
+    if {$to < $length - 1} {
         append out \u2026
     }
     return $out
@@ -2582,6 +2619,7 @@ proc ::featherweight::recall_open {entry marked} {
             [string map [list \u0001 {} \u0002 {}] $line]]
         incr runes [string length $line]
     }
+    append out [recall_footer] \n
     return $out
 }
 
@@ -2600,6 +2638,13 @@ proc ::featherweight::recall_time entry {
         return {}
     }
     return [format_time $time]
+}
+
+
+# What every result that shows the record says last: hits read as facts,
+# and they are quotes from the past -- the files are what is true now.
+proc ::featherweight::recall_footer {} {
+    return {recall shows what was said; for what is true now, check the files.}
 }
 
 
@@ -2754,7 +2799,10 @@ proc ::featherweight::tool_recall arguments {
 
     append out "Recall [list $pattern] in session $session\n"
     if {$shown == 0} {
-        append out {No matches outside this conversation}
+        # A valid query that finds nothing usually ANDs words that live in
+        # different messages. Say which, so the next query loosens instead
+        # of repeating.
+        append out {No matches outside this conversation. A query is ANDed: words in different messages never match together, so try fewer words}
     } else {
         append out "[expr {$shown < [llength $hits] ? "Showing $shown of [llength $hits] messages" : "[llength $hits] messages"}] outside this conversation, newest first"
         if {$shown < [llength $hits]} {
@@ -2793,6 +2841,9 @@ proc ::featherweight::tool_recall arguments {
         lassign $hit entry text
         append out "\n[dict get $entry id] \u00b7 turn [dict get $entry turn] of $turns \u00b7 [recall_speaker $entry] \u00b7 [recall_time $entry]\n"
         append out [recall_lines $text 2 3 [dict get $entry id]]
+    }
+    if {$shown > 0} {
+        append out [recall_footer] \n
     }
     return $out
 }

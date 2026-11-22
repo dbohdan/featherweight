@@ -154,4 +154,22 @@ ok "/compact still folds when context_size is off" {
             <= $medium_tokens / 2}
 }
 
+puts "== the fold note points at the project's instructions =="
+set project $::featherweight::project_root
+set repo [file normalize [file join [file dirname [info script]] ..]]
+ok "with an AGENTS.md by the project root, the note points to it" {
+    set ::featherweight::project_root $repo
+    set note [::featherweight::content_display \
+        [dict get [::featherweight::roll_note {what was said}] content]]
+    expr {[string first [file join $repo AGENTS.md] $note] >= 0}
+}
+ok "without one, the note says nothing about instructions" {
+    set ::featherweight::project_root $::test::work
+    set note [::featherweight::content_display \
+        [dict get [::featherweight::roll_note {what was said}] content]]
+    expr {[string first {agent instructions} $note] < 0
+        && [string first {Earlier turns} $note] >= 0}
+}
+set ::featherweight::project_root $project
+
 test::finish
