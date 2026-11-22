@@ -58,6 +58,21 @@ ok "a missing key is named, not sent empty" {
     expr {$code == 1
         && [string first {OPENROUTER_API_KEY} $message] >= 0}
 }
+dict set ::featherweight::config api_key {   }
+set had_blank_key [info exists ::env(OPENROUTER_API_KEY)]
+if {$had_blank_key} {
+    set saved_blank_key $::env(OPENROUTER_API_KEY)
+    unset ::env(OPENROUTER_API_KEY)
+}
+set code [catch {::featherweight::api_key} message]
+if {$had_blank_key} {
+    set ::env(OPENROUTER_API_KEY) $saved_blank_key
+}
+dict set ::featherweight::config api_key {}
+ok "a blank key is a missing key, not a key" {
+    expr {$code == 1
+        && [string first {OPENROUTER_API_KEY} $message] >= 0}
+}
 ok "default session holds the system message" {
     set messages [::featherweight::load_session default]
     expr {[llength $messages] == 1
@@ -173,6 +188,9 @@ ok "the refusal names the API path to use" {
     catch {::featherweight::init_config} ::featherweight::loaded
     expr {[string first {https://openrouter.ai/api/v1/chat/completions} $::featherweight::loaded] >= 0}
 }
+write_config {set endpoint https://example.test/api/v1/}
+fails "an endpoint with a trailing slash is refused" {::featherweight::init_config}
+write_config {}
 
 puts "== provider lists compose, one slug cannot be both =="
 write_config {

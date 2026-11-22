@@ -125,7 +125,7 @@ Use run_code for other operations in the user's environment.} \
         }
         read_file {
             -name read_file
-            -description {Read a text file's contents with line numbers. Returns a window of the file; use offset and limit to page through a long one.}
+            -description {Read a UTF-8 text file's contents with line numbers. Returns a window of the file; use offset and limit (lines, not bytes) to page through a long one. The numbers and their arrow are display, not file content.}
             -param {path string {The file's path: absolute, or relative to the current working directory, which a model's cd (or /eval) can move -- prefer an absolute path for project files.}}
             -param {offset integer {The first line to return, 1-based. Omit to start at the beginning.}}
             -param {limit integer {How many lines to return. Omit for a default window of 2000 lines.}}
@@ -178,6 +178,11 @@ namespace eval ::featherweight {
 
     # How many times the current request has been sent again after a failure.
     variable retry_count 0
+    # Which turn a scheduled retry belongs to: stop and a new turn both leave
+    # busy set, so busy alone cannot say whose timer is firing. See
+    # retry_pending.
+    variable retry_token {}
+    variable retry_serial 0
 
     # The color of each debug category. A fold marker's underline is drawn
     # in the color of the tag that sets it, so the marker's own tag carries
@@ -296,7 +301,8 @@ proc ::featherweight::session_exists {name} {
 }
 
 
-# The names of every session that has a file, sorted.
+# The names of every session that has a file, sorted. Dotfiles are left
+# out: the glob matches what a session name may be.
 proc ::featherweight::session_names {} {
     set directory [sessions_dir]
     if {![file isdirectory $directory]} {
@@ -493,6 +499,9 @@ proc ::featherweight::init_config {} {
             || [string match {http://openrouter.ai/v1/*} $endpoint]} {
         error {endpoint https://openrouter.ai/v1/... is not OpenRouter's API: use https://openrouter.ai/api/v1/chat/completions}
     }
+    if {[string match {*/} $endpoint]} {
+        error "[config_path]: endpoint $endpoint ends with a trailing slash: drop it, curl would send a doubled path"
+    }
 
     # How often to send a request again when the network or the server drops
     # it, and how long one request may take.
@@ -576,11 +585,14 @@ proc ::featherweight::init_config {} {
 # itself out of the file -- and that wins. Otherwise the key comes from
 # OPENROUTER_API_KEY in the environment, which is how Featherweight worked
 # before it had a config file: exporting that one variable is still enough.
-# With neither, the request is refused here by name rather than sent empty.
+# With neither -- or with a value set for it that is empty -- the request
+# is refused here by name rather than sent empty.
 proc ::featherweight::api_key {} {
     variable config
 
-    set key [dict get $config api_key]
+    # Trimmed of the whitespace and braces a hand-edited line can carry: an
+    # empty value is no key at all.
+    set key [string trim [dict get $config api_key]]
     if {$key ne {}} {
         return $key
     }
@@ -638,6 +650,7 @@ proc ::featherweight::join_session_records {records} {
 
 
 # A message record: it has a role -- user, assistant, tool, or system.
+# (Text non-strings are read as the empty message rather than throwing.)
 proc ::featherweight::is_message {record} {
     if {[catch {dict keys $record}]} {
         return 0
@@ -1387,8 +1400,8 @@ proc ::featherweight::json_content parts {
             if {$url eq {}} {
                 # The stored copy could not be read -- moved on disk, or
                 # deleted by a detach before those stopped deleting. Say so
-                # rather than fail the request: the words around it still
-                # go out.
+                # rather than fail the request: the words around it still go
+                # out, and Debug names the file to attach again.
                 debug_log error "attachment is missing: [dict get $part name]"
                 lappend out [::json::write object \
                     type [::json::write string text] \
@@ -1888,6 +1901,8 @@ proc ::run_code::puts args {
 # state -- the configuration, the sessions, the interface -- which lives in
 # the harness's thread. In the harness itself this is an eval at the top
 # level. Tk belongs to the harness too, so widgets are built through this.
+# The watchdog does not watch this: a script sent here runs to its end
+# before the thread it came from resumes, so keep it short.
 proc ::run_code::harness {script} {
     variable harness_tid
 
@@ -1920,7 +1935,9 @@ proc ::run_code::duration {value} {
 }
 
 
-# The command that reports a timeout, in words a model can act on.
+# The command that reports a timeout, in words a model can act on: a
+# timeout stops the call, not its effects -- a write that landed before
+# the kill stays written, so check what ran before running it again.
 proc ::run_code::timeout_message {command milliseconds tree} {
     set seconds [expr {$milliseconds / 1000.0}]
     set message "timed out after [format %g $seconds]s: $command. The command was killed"
@@ -2714,8 +2731,8 @@ proc ::featherweight::tool_recall arguments {
     }
 
     # A hit's id passed as the pattern can only match itself, and ids are
-    # not text in the record: open the message instead. (A live session did
-    # send an id as a pattern, escaped, after being refused.)
+    # not text in the record: open the message instead. A live session did
+    # this with an id escaped as a pattern, after being refused.
     if {$id eq {} && [regexp {^t([0-9]+)\\?\.([0-9]+)$} $pattern -> turn message]} {
         set id t$turn.$message
         return "[list $pattern] is a message id, not text in the record, so it was opened as id=[list $id].\n[recall_open_id $entries $id]"
@@ -2879,7 +2896,8 @@ proc ::featherweight::tool_recall arguments {
 # each tool runs and its result is appended, and the next request goes out
 # until the answer names none. Failures the retry path classifies as worth
 # another attempt -- a dropped connection, a server asking for patience --
-# are tried again, up to the configured limit.
+# are tried again, up to the configured limit -- see retry_request for
+# which ones.
 
 # The answer as we store it: its content, its tool calls, and its reasoning
 # for the record -- the reasoning is never sent back.
@@ -2985,14 +3003,17 @@ proc ::featherweight::curl_error {output close_error} {
 }
 
 
-# Retry after a pause until the configured retry limit is reached. Only
-# potentially recoverable failures come here: curl could not connect,
-# timed out, or lost its connection; or the server returned 429 or 5xx.
-# The pause grows 1, 2, 4, 8, 16 seconds.
+# Retry after a pause until the configured retry limit is reached. What
+# comes here: curl could not connect, timed out, lost its connection or
+# exited non-zero (so an authentication failure is retried too, and gives
+# up like the rest); or the server returned 429 or 5xx. The pause grows
+# 1, 2, 4, 8, 16 seconds. The limit is per chain: it is spent only when
+# a response arrives clean.
 proc ::featherweight::retry_request {why} {
     variable busy
     variable config
     variable retry_count
+    variable retry_token
 
     incr retry_count
     set retries 5
@@ -3011,14 +3032,19 @@ proc ::featherweight::retry_request {why} {
         set delay 16
     }
     debug_log error "retry $retry_count of $retries in $delay s: $why"
-    after [expr {$delay * 1000}] [list [namespace current]::retry_pending]
+    after [expr {$delay * 1000}] [list [namespace current]::retry_pending $retry_token]
 }
 
 
-# One scheduled retry. The turn may have been stopped while it waited.
-proc ::featherweight::retry_pending {} {
+# One scheduled retry, owned by the turn that scheduled it: stop followed by
+# Send leaves busy set throughout, so a timer from the stopped turn would
+# otherwise start a second request inside the new one. An empty token means
+# no turn claimed this callback (the tests call it directly).
+proc ::featherweight::retry_pending {{token {}}} {
     variable busy
+    variable retry_token
     if {!$busy} { return }
+    if {$token ne {} && $token ne $retry_token} { return }
     request_async
 }
 
@@ -3053,20 +3079,21 @@ proc ::featherweight::request_async {} {
     variable request_channels
 
     if {!$busy} { return }
-    # Everything that builds the request is inside this catch. An error that
-    # escaped it is what left the interface saying "Working..." forever, with
-    # Tk's dialog up behind it and nothing in the log but the traceback.
+    # The invariant: everything that builds the request is inside this catch,
+    # and every way out of it clears the busy flag. It was not always so --
+    # the headers were built after it, and a missing API key threw past the
+    # catch, leaving the interface on "Working..." forever with Tk's dialog
+    # up behind it and nothing in the log but the traceback.
     if {[catch {
         set messages [prepare_request]
         set payload [json_payload [dict get $config model] $json_tools $messages]
+        set header_options [request_header_options]
     } error]} {
         debug_log error $error
         set_ui_busy 0
         return
     }
     debug_log request $payload
-
-    set header_options [request_header_options]
 
     if {[catch {
         set ch [open |[list curl \
@@ -3171,7 +3198,6 @@ proc ::featherweight::request_readable ch {
         retry_request "curl ended without an HTTP response"
         return
     }
-    set retry_count 0
 
     set data [string range $output 0 [expr {$marker - 1}]]
 
@@ -3189,6 +3215,8 @@ proc ::featherweight::request_readable ch {
         return
     }
 
+    # The response arrived and parses as one: the budget is spent again.
+    set retry_count 0
     if {[catch {response_message $data} cleaned]} {
         debug_log error $cleaned
         set_ui_busy 0
@@ -3816,17 +3844,20 @@ proc ::featherweight::set_ui_busy {flag} {
 
 
 # Stop the turn in progress: the request being sent or retried, the tool
-# call running, all of it.
+# call running, all of it. Stop ends the turn; it does not undo what the
+# turn's tools already did.
 proc ::featherweight::stop {} {
     variable busy
     variable curl_data
     variable request_channels
     variable retry_count
+    variable retry_token
     variable run_code_token
 
     if {!$busy} { return }
     set busy 0
     set retry_count 0
+    set retry_token {}
     if {[info exists run_code_token] && $run_code_token ne {}} {
         run_code_expire $run_code_token stopped
     }
@@ -3861,6 +3892,8 @@ proc ::featherweight::submit {} {
     variable W
     variable busy
     variable retry_count
+    variable retry_serial
+    variable retry_token
     variable attachments
     if {$busy} { return }
     set entry [dict get $W entry]
@@ -3887,6 +3920,7 @@ proc ::featherweight::submit {} {
     set message [append_message $message]
     ui_user [content_display [dict get $message content]] [message_time $message]
     set retry_count 0
+    set retry_token r[incr retry_serial]
     set_ui_busy 1
     request_async
 }
@@ -4270,8 +4304,10 @@ proc ::featherweight::build_ui {} {
 # The same state without a window: what a request would be, what a fold
 # would cut, what the sessions hold. Nothing here sends a request; the
 # replay runs one turn from recorded responses against a copied state.
-# What the copy does not cover: the recorded tools run for real, and debug
-# eval runs in the harness and can change what is stored.
+# What the copy does not cover: the recorded tools run for real against
+# the project, session records can hold absolute attachment paths into the
+# real state, and debug eval runs in the harness and can change what is
+# stored. It is a copy of the state, not a sandbox.
 
 proc ::featherweight::usage {} {
     return {Usage: tclsh featherweight.tcl [debug <subcommand> [options]]
@@ -4425,6 +4461,9 @@ proc ::featherweight::script_request {options} {
         }
     }
 
+    if {$replay eq {} && $keep} {
+        usage_error {--keep applies to --replay: it keeps the copied state after a completed replay}
+    }
     if {$replay ne {}} {
         if {$last > 0} { usage_error {--last does not apply with --replay} }
         return [replay_turn $replay $session $keep]
@@ -4704,7 +4743,10 @@ proc ::featherweight::session_show {name last} {
 
 # Validate the configuration, the state, and every session file. Returns how
 # many problems it found; this proc writes nothing (the command that calls it
-# has already loaded the state, which can seed a missing session).
+# has already loaded the state, which can seed a missing session). What a
+# clean run proves: the config file parses and its names are legal, the state
+# parses, every session parses, the current session exists -- not that the
+# values are useful ones (a nonsensical retries or timeout passes).
 proc ::featherweight::session_check {} {
     variable config
 
@@ -4712,7 +4754,7 @@ proc ::featherweight::session_check {} {
 
     set path [config_path]
     if {[file exists $path] && [catch {load_config} error]} {
-        ::puts stderr "config: $path: $error"
+        ::puts stderr "config: $error"
         incr problems
     } else {
         ::puts stdout "config: ok ($path)"
@@ -4896,7 +4938,8 @@ proc ::featherweight::script_selftest {options} {
 
 # --- the entry point ---
 #
-# With arguments left after -m and -s, script mode; without them, the window.
+# With arguments left after -m and -s, script mode; without them, the
+# window. Only debug subcommands run from here; -m and -s alone open it.
 
 # The options the window starts with: -m/--model and -s/--session are the
 # /model and /session its user would otherwise type once it is open. What
@@ -4979,6 +5022,7 @@ proc ::featherweight::main {argv0 argv} {
     if {[catch {package require Tk} err]} {
         ::puts stderr "Tk/display unavailable ($err)."
         ::puts stderr "For a headless run: tclsh [file tail $argv0] --help"
+        ::puts stderr "(debug --help prints usage but exits 2; --help exits 0)"
         exit 1
     }
 
@@ -4991,6 +5035,7 @@ proc ::featherweight::main {argv0 argv} {
         ::puts stderr "Could not create UI ($err)."
         catch {destroy .}
         ::puts stderr "For a headless run: tclsh [file tail $argv0] --help"
+        ::puts stderr "(debug --help prints usage but exits 2; --help exits 0)"
         exit 1
     }
 

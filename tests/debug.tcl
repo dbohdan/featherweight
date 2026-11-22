@@ -47,6 +47,11 @@ ok "session check reports the state file" {
     expr {[dict get $r code] == 0
         && [string first "state: ok" [dict get $r output]] >= 0}
 }
+set r [run_cli {debug request --keep}]
+ok "--keep without --replay is refused" {
+    expr {[dict get $r code] == 2
+        && [string first {--keep applies to --replay} [dict get $r output]] >= 0}
+}
 set r [run_cli {-m}]
 ok "-m needs a model name" {
     expr {[dict get $r code] == 2

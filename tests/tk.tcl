@@ -344,6 +344,52 @@ unset -nocomplain ::featherweight::request_channels($xp_channel)
 check "a response without an exit code retries when no HTTP status came" \
     {$xp_retries == 1 && $xp_busy == 1}
 
+# The retry budget is spent only when a response arrives clean: three
+# consecutive 429s with retries set to 2 exhaust the limit (it used to reset
+# before the 429 branch, so each one read as "retry 1" forever).
+set pane_mark [string length [$dbg get 1.0 end]]
+dict set ::featherweight::config retries 2
+set ::featherweight::retry_count 0
+set ::featherweight::retry_token {}
+set ::featherweight::busy 1
+set four29 "HTTP/1.1 429 Too Many Requests\r\nX: y\r\n\r\n{}\n429 0 ok"
+for {set i 0} {$i < 3} {incr i} {
+    set ch429 [file tempfile p429]
+    puts -nonewline $ch429 $four29
+    flush $ch429
+    seek $ch429 0
+    set ::featherweight::curl_data($ch429) {}
+    set ::featherweight::request_channels($ch429) 1
+    ::featherweight::request_readable $ch429
+    unset -nocomplain ::featherweight::curl_data($ch429)
+    unset -nocomplain ::featherweight::request_channels($ch429)
+}
+set after_429 [string range [$dbg get 1.0 end] $pane_mark end]
+check "a string of 429s exhausts the configured retries" \
+    {[string first {giving up after 2 retries} $after_429] >= 0
+        && $::featherweight::busy == 0}
+
+# A scheduled retry belongs to the turn that scheduled it: Stop followed by
+# Send leaves busy set throughout, so a timer from the stopped turn must not
+# start a second request inside the new one. request_async is stood in for,
+# so nothing goes on the network.
+set ::featherweight::busy 1
+set ::featherweight::retry_token current-turn
+rename ::featherweight::request_async ::featherweight::request_async_real
+proc ::featherweight::request_async {} { set ::test_fired [expr {$::test_fired + 1}] }
+set ::test_fired 0
+::featherweight::retry_pending left-over-turn
+set stale_fired $::test_fired
+::featherweight::retry_pending {}
+set owned_fired $::test_fired
+rename ::featherweight::request_async {}
+rename ::featherweight::request_async_real ::featherweight::request_async
+set ::featherweight::busy 0
+check "a retry left over from a stopped turn does not fire" \
+    {$stale_fired == 0}
+check "an unowned retry still fires (the seam the tests use)" \
+    {$owned_fired == 1}
+
 # New text is followed only when the view already shows its end: a reader in
 # the middle keeps their place, and the conversation and the debug log
 # answer for themselves. debug_log gates on the config's debug flag.
