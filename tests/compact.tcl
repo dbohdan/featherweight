@@ -168,7 +168,7 @@ ok "without one, the note says nothing about instructions" {
     set note [::featherweight::content_display \
         [dict get [::featherweight::roll_note {what was said}] content]]
     expr {[string first {agent instructions} $note] < 0
-        && [string first {Earlier turns} $note] >= 0}
+        && [string first {earlier turns} $note] >= 0}
 }
 set ::featherweight::project_root $project
 

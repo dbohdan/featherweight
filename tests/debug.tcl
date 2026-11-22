@@ -29,6 +29,24 @@ ok "the help lists the startup options" {
     expr {[string first {--model} [dict get $r output]] >= 0
         && [string first {--session} [dict get $r output]] >= 0}
 }
+ok "--help says what a replay really does" {
+    expr {[string first {replay only recordings you trust} [dict get $r output]] >= 0
+        && [string first {Loading the state creates} [dict get $r output]] >= 0}
+}
+set saved_display [expr {[info exists ::env(DISPLAY)] ? $::env(DISPLAY) : {}}]
+if {$saved_display ne {}} { unset ::env(DISPLAY) }
+set r [run_cli {}]
+if {$saved_display ne {}} { set ::env(DISPLAY) $saved_display }
+ok "without a display, the hint names tclsh" {
+    expr {[dict get $r code] == 1
+        && [string first {For a headless run: tclsh featherweight.tcl --help} [dict get $r output]] >= 0}
+}
+set config_path [::featherweight::config_path]
+set r [run_cli {debug session check}]
+ok "session check reports the state file" {
+    expr {[dict get $r code] == 0
+        && [string first "state: ok" [dict get $r output]] >= 0}
+}
 set r [run_cli {-m}]
 ok "-m needs a model name" {
     expr {[dict get $r code] == 2

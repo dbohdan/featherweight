@@ -127,10 +127,10 @@ ok "a search needs a pattern or an id" {
 puts "== what a result is worth as fact =="
 set out [recall [dict create pattern zirconium]]
 ok "a search with hits says it is history, not current state" {
-    expr {[string first {recall shows what was said; for what is true now, check the files} $out] >= 0}
+    expr {[string first {recall shows what was said, not what is true now; check the files} $out] >= 0}
 }
 ok "an opened message says it too" {
-    expr {[string first {for what is true now, check the files} \
+    expr {[string first {not what is true now; check the files} \
         [recall [dict create id $hit_id]]] >= 0}
 }
 ok "no matches tells why a query that looks right finds nothing" {
@@ -138,7 +138,7 @@ ok "no matches tells why a query that looks right finds nothing" {
         [recall [dict create pattern kwantumzest]]] >= 0}
 }
 ok "a message that cannot be opened gets no reminder" {
-    expr {[string first {for what is true now} \
+    expr {[string first {not what is true now} \
         [recall [dict create id t99.99]]] < 0}
 }
 

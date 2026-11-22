@@ -66,9 +66,9 @@ namespace eval ::featherweight {
 
     # Every setting, with its default. config.tcl overrides these -- except
     # the three in state_keys, which only featherweight/state may set -- and
-    # a name added that is not here is an error. So this dict is both the
-    # fallback and the list of legal settings; state_keys below is what is
-    # config's no longer.
+    # a name the file adds that is not here is an error. So this dict is both
+    # the fallback and the list of legal settings; the three below are no
+    # longer config's to set.
     variable default_config [dict create \
         api_key {} \
         debug true \
@@ -110,8 +110,9 @@ Use run_code for other operations in the user's environment.} \
     variable sessions [dict create]
 
     # Where the state directory is when script mode has moved it: a replayed
-    # turn runs against a throwaway copy so the real sessions stay untouched.
-    # Empty means the ordinary launch-directory state.
+    # turn runs against a throwaway copy so the real sessions stay untouched
+    # -- the copy covers the state only; the recorded tools run against the
+    # real project. Empty means the ordinary launch-directory state.
     variable state_root {}
 
     variable tools_available [subst {
@@ -125,7 +126,7 @@ Use run_code for other operations in the user's environment.} \
         read_file {
             -name read_file
             -description {Read a text file's contents with line numbers. Returns a window of the file; use offset and limit to page through a long one.}
-            -param {path string {The file's path, relative to the project root. An absolute path also works; relative is preferred for project files.}}
+            -param {path string {The file's path: absolute, or relative to the current working directory, which a model's cd (or /eval) can move -- prefer an absolute path for project files.}}
             -param {offset integer {The first line to return, 1-based. Omit to start at the beginning.}}
             -param {limit integer {How many lines to return. Omit for a default window of 2000 lines.}}
             -required path
@@ -133,8 +134,8 @@ Use run_code for other operations in the user's environment.} \
         }
         write_file {
             -name write_file
-            -description {Write a file with the given full contents, creating it or completely overwriting it if it already exists. Applies immediately. To change part of an existing file use edit_file instead; use this only when you are providing the whole file.}
-            -param {path string {The file's path, relative to the project root. An absolute path also works; relative is preferred for project files.}}
+            -description {Write a file with the given full contents, creating it or completely overwriting it if it already exists. Missing parent directories are created. Applies immediately. To change part of an existing file use edit_file instead; use this only when you are providing the whole file.}
+            -param {path string {The file's path: absolute, or relative to the current working directory, which a model's cd (or /eval) can move -- prefer an absolute path for project files.}}
             -param {content string {The complete contents of the file.}}
             -required {path content}
             -command ::featherweight::tool_write_file
@@ -142,7 +143,7 @@ Use run_code for other operations in the user's environment.} \
         edit_file {
             -name edit_file
             -description {Replace an exact span of text in a file. The edit applies immediately. Make one call per change; call it several times to make several changes.}
-            -param {path string {The file's path, relative to the project root. An absolute path also works; relative is preferred for project files.}}
+            -param {path string {The file's path: absolute, or relative to the current working directory, which a model's cd (or /eval) can move -- prefer an absolute path for project files.}}
             -param {old_string string {The exact existing text to replace, character for character, including all whitespace, comments, and docstrings. It must match exactly once: include enough surrounding lines to pick out the one place you mean, and make a separate call for each place if you mean several.}}
             -param {new_string string {The text to put in its place.}}
             -param {replace_all boolean {Replace every occurrence of old_string instead of requiring exactly one. Default false. Use it when the same text should change everywhere in the file.}}
@@ -156,11 +157,11 @@ Use run_code for other operations in the user's environment.} \
         }
         recall {
             -name recall
-            -description {Search this session's record: every message of the session as it was said, including earlier turns that have been compacted, summarized or dropped from this conversation. Use it to find something said, read or worked out earlier that you can no longer see. Matches in messages still in this conversation are counted, not shown. Results are newest first; each hit has an id, which you can pass back to see that message whole.}
-            -param {pattern string {An FTS5 full-text query, as SQLite's MATCH takes: words are ANDed, or finds either, "words in quotes" is a phrase, word* matches a prefix, -word excludes. A query that is not valid FTS5 is searched for as a phrase. Required unless id is given.}}
-            -param {from string {Which messages to search: "conversation" (the default) is what the user and you said; "tools" is tool output and tool calls; "all" is both.}}
+            -description {Search this session's record: every message of the session as it was said, including earlier turns that have been compacted, summarized or dropped from this conversation. Use it to find something said, read or worked out earlier that you can no longer see. Matches in messages still in this conversation are counted, not shown. Results are newest first; each hit has an id, which you can pass back to open that message (long ones are capped).}
+            -param {pattern string {An FTS5 full-text query, as SQLite's MATCH takes: words are ANDed, OR (uppercase) finds either, "words in quotes" is a phrase, word* matches a prefix, NOT -word excludes. A query that is not valid FTS5 is searched for as a phrase. Required unless id is given.}}
+            -param {from string {Which messages to search: "conversation" (the default) is what the user and you said, tool calls included; "tools" is tool output, the results; "all" is both.}}
             -param {newest integer {How many matching messages to show, newest first. Default 10, at most 50.}}
-            -param {id string {Optional. A hit's id, such as "t4.3", to see that message whole; lines matching pattern, if one is given, are marked.}}
+            -param {id string {Optional. A hit's id, such as "t4.3", to open that message whole (up to its cap); lines matching pattern, if one is given, are marked.}}
             -param {session string {Which session's record to search: the current one by default; name another to search it instead.}}
             -command ::featherweight::tool_recall
         }
@@ -180,8 +181,8 @@ namespace eval ::featherweight {
 
     # The color of each debug category. A fold marker's underline is drawn
     # in the color of the tag that sets it, so the marker's own tag carries
-    # both the underline and its color -- set the color anywhere else and
-    # Tk draws the line in the widget's foreground instead.
+    # both the underline and its color -- the underline's color set
+    # explicitly, or Tk would draw the line in the widget's foreground.
     variable debug_colors [dict create \
         error #ff6b6b \
         request #4fc3f7 \
@@ -317,11 +318,11 @@ proc ::featherweight::session_names {} {
 
 
 # Evaluate config.tcl and return what it set, as a dict. The file is plain
-# Tcl run once in a safe interpreter: no exec, no exit, no package, file only
-# does path arithmetic -- no I/O at all -- and a copy of ::env, so
-# set api_key $::env(NAME) works. Every name the file sets must be one
-# default_config has; a name it does not have is a typo, refused by name.
-# Nothing here writes the file.
+# Tcl, evaluated in a safe interpreter on every load: no exec, no exit, no
+# package, file only does path arithmetic, and a copy of ::env, so
+# set api_key $::env(NAME) works. Every new variable the file leaves behind
+# must be one default_config has; one it does not have is a typo, refused by
+# name. Nothing here writes the file.
 proc ::featherweight::load_config {} {
     variable default_config
     variable state_keys
@@ -341,15 +342,15 @@ proc ::featherweight::load_config {} {
         ::safe::interpCreate $child
     }
     try {
-        # exit and package are the two commands of a safe child that could
-        # still leave the config's world: exit ends the load mid-way, package
-        # reads code from disk (measured: package require http runs). The
-        # rest of ::safe's refusals -- open, exec, source, glob, load, cd --
-        # carry the load; a busy loop here hangs the start, which is on a par
-        # with a shell rc file. (interp limit time/commands would be the
-        # watchdog, but on 8.6.14 and 9.0.0 alike a time limit kills trivial
-        # evals at a few evals in whatever N is, and a commands limit never
-        # trips; measured, so neither is used.)
+        # Config evaluation has no watchdog: a busy loop here hangs the start,
+        # on a par with a shell rc file. exit and package are the two commands
+        # of a safe child that could still leave the config's world: exit ends
+        # the load mid-way, package reads code from disk (measured: package
+        # require http runs). The rest of ::safe's refusals -- open, exec,
+        # source, glob, load, cd -- carry the load. An interp limit would be
+        # the watchdog, but measured on 8.6.14 and 9.0.0 alike a time limit
+        # kills trivial evals and a commands limit never trips, so neither is
+        # set.
         catch {interp alias $child exit {}}
         interp hide $child package
         interp eval $child [list array set ::env [array get ::env]]
@@ -388,8 +389,8 @@ proc ::featherweight::load_config {} {
 # a malformed line or a name that is not one of the three, is an error
 # naming the line. What the caller does then differs from config on purpose:
 # config is refused whole because the user wrote it deliberately, state is
-# discarded with a warning because it is disposable -- deleting it is how it
-# resets.
+# ignored with a warning because it is disposable -- the file stays until
+# the next save rewrites it, and deleting it is how it resets.
 proc ::featherweight::load_state {} {
     variable state_keys
 
@@ -456,10 +457,11 @@ proc ::featherweight::init_config {} {
     variable startup_overrides
 
     # State sits over config.tcl: for the three keys only featherweight/
-    # state may set, the harness's own file beats the user's. A state file
-    # that cannot be read is discarded -- the reason goes to stderr -- and
-    # the defaults stand. A context_size state cannot make sense of is
-    # dropped the same way rather than refusing to start over it.
+    # state may set, the harness's own file beats the user's. State that
+    # cannot be read is ignored for this run -- the reason goes to stderr,
+    # and the file stays for the next one -- and the defaults stand. A
+    # context_size state cannot make sense of is dropped the same way
+    # rather than refusing to start over it.
     set state [dict create]
     if {[catch {load_state} state]} {
         ::puts stderr "warning: $state -- using the defaults"
@@ -526,10 +528,10 @@ proc ::featherweight::init_config {} {
         error {font_size must be an integer of at least 6}
     }
 
-    # OpenRouter's routing: an order (one slug pins), an ignore, and whether
-    # OpenRouter may fall back from an order. The two lists compose, but the
-    # same slug in both is a contradiction, caught here rather than at the
-    # first request. Slugs come from /api/v1/models/<model>/endpoints.
+    # OpenRouter's routing: an order, an ignore, and whether OpenRouter may
+    # fall back from an order. The two lists compose, but the same slug in
+    # both is a contradiction, caught here rather than at the first request.
+    # Slugs come from /api/v1/models/<model>/endpoints.
     if {[catch {llength [dict get $config provider_order]}]} {
         error {provider_order must be a list of provider slugs}
     }
@@ -585,7 +587,7 @@ proc ::featherweight::api_key {} {
     if {[info exists ::env(OPENROUTER_API_KEY)]} {
         return $::env(OPENROUTER_API_KEY)
     }
-    error {OPENROUTER_API_KEY is not set: export OPENROUTER_API_KEY, or set api_key in config.tcl}
+    error {OPENROUTER_API_KEY is not set: set api_key in config.tcl or export it before launching}
 }
 
 
@@ -597,14 +599,16 @@ proc ::featherweight::api_key {} {
 # parsing individual lines could fail on an unmatched brace. See
 # session_records and join_session_records.
 #
-# Session files are append-only as the conversation grows, retaining even
-# the history cut by compaction: the file is the conversation itself.
-# Compaction appends a marker containing a summary; the live conversation
-# becomes that summary and everything after the marker. Earlier history
-# remains untouched, so a crash during compaction cannot lose it.
+# Session files are append-only as the conversation grows: records are
+# added, earlier ones are not overwritten. A compaction appends a marker
+# containing a summary and another copy of the kept tail; the live
+# conversation becomes that summary and everything after the marker, and
+# everything above it stays in the file. A write interrupted mid-append can
+# leave a partial line -- damage session check reports, not history lost.
 
 # Parse a session file's text into its records. Raises an error naming the
-# record at fault rather than failing partway through.
+# record at fault -- or that the file is not a Tcl list at all -- rather
+# than failing partway through.
 proc ::featherweight::session_records {content} {
     if {[catch {llength $content} count]} {
         error "session is not a Tcl list"
@@ -899,8 +903,9 @@ proc ::featherweight::message_tokens_uncached message {
 # On the 750-message conversation this takes those passes from about 200ms
 # to one.
 #
-# The cache is bounded twice over, by entries and by bytes, and drops the
-# least recently used fifth in one pass when it grows past either bound.
+# The cache is bounded twice over, by entries and by the characters its
+# values hold, and drops the least recently used fifth in one pass when it
+# grows past either threshold.
 proc ::featherweight::memo {name key body} {
     variable memo_bytes
     variable memo_clock
@@ -1008,14 +1013,15 @@ proc ::featherweight::image_dimensions {path} {
 
 # What one image adds to a request.
 #
-# There is no counting an image the way there is counting text: the number is
-# the provider's, computed from dimensions by a formula each one documents
-# differently, so this is declared rather than measured. OpenAI bills a base
-# plus one charge per 512-pixel tile, which is what an OpenRouter request
-# meets; Anthropic, for comparison, documents width x height / 750. Both are
+# There is no counting an image the way there is counting text: the number
+# is the provider's, computed from dimensions by a formula each one
+# documents differently, so this is declared rather than measured. OpenAI
+# bills a base plus one charge per 512-pixel tile -- the formula taken
+# here; Anthropic, for comparison, documents width x height / 750. Which
+# formula the routed provider applies, this does not ask. Both are
 # approximations: a provider that resizes before counting will disagree.
-# Treat the number as the right order of magnitude, which is what a context
-# guard needs, and not as a bill.
+# Treat the number as the right order of magnitude, which is what a
+# context guard needs, and not as a bill.
 proc ::featherweight::image_tokens {path} {
     set dimensions [image_dimensions $path]
     if {[llength $dimensions] != 2} {
@@ -1044,8 +1050,9 @@ proc ::featherweight::tools_tokens json_tools {
 }
 
 
-# What the automatic fold aims at: half the context window, never less than
-# 2048 tokens.
+# When the automatic fold triggers: half the context window, never less
+# than 2048 tokens. fold_plan cuts for half this budget -- a quarter of
+# the window.
 proc ::featherweight::history_budget {} {
     variable config
     if {![dict exists $config context_size]} {
@@ -1084,7 +1091,8 @@ proc ::featherweight::context_report {} {
 # --- folding history to fit ---
 #
 # A conversation outgrows its window. A fold drops the oldest turns and
-# keeps what the user said in them, quoted and summarized, and records the
+# keeps what the user said in them -- quoted, not summarized, since a
+# summary would have to invent what the work found out -- and records the
 # cut in the session rather than making it.
 
 # A note from the harness itself, shown to the model as a user message: the
@@ -1130,15 +1138,15 @@ proc ::featherweight::agents_note {} {
     if {![file exists $path]} {
         return {}
     }
-    return "The project's agent instructions are in $path. Read them before you decide you lack context; they can point to the files that catch you up."
+    return "The project's agent instructions are in $path. Read them before you change this project; they can point to the files that catch you up."
 }
 
 
-# The note that stands in for the turns a fold drops: what the user said in
-# them, quoted word for word, where the rest of them went, and -- when the
-# project has any -- its own instructions to fall back on.
+# The note that stands in for the turns a fold drops: the user messages
+# from this fold, quoted as their display text, where the rest of them
+# went, and -- when the project has any -- its own instructions to read.
 proc ::featherweight::roll_note texts {
-    set text {Earlier turns of this session were dropped to keep it inside the context window. What the user said in them is quoted below, word for word, oldest first; the rest of those turns is in the session record.}
+    set text {This session's earlier turns were dropped to keep it inside the context window. The user messages from them are quoted below, oldest first; the rest of those turns is in the session record.}
     foreach message $texts {
         append text "\n\n> [string map [list "\n" "\n> "] $message]"
     }
@@ -1146,7 +1154,7 @@ proc ::featherweight::roll_note texts {
     # a clause in the label read first, and the instruction after the quotes,
     # nearest the turn that needs it. Without it models answer "I don't know"
     # with the answer one search away.
-    append text "\n\nThe rest of those turns, including your own replies and the output of every tool call, is kept in the session record, and the recall tool searches it. When a question concerns something said, read or worked out in those turns, search the record before deciding you don't know; file contents and command output need from=\"all\". Re-read a file only when its current contents are what you need."
+    append text "\n\nYour own replies and the output of every tool call from those turns are in the session record, and the recall tool searches it. Continue the task those turns were about; to recover a decision, a reply or a result, search the record for it before deciding you lack context; file contents and command output need from=\"all\". Re-read a file only when its current contents are what you need."
     set agents [agents_note]
     if {$agents ne {}} {
         append text "\n\n$agents"
@@ -1164,9 +1172,10 @@ proc ::featherweight::roll_note texts {
 #   said       the user texts that note would quote
 #   compacted  the messages the session would then hold
 #   target     the token count the cut is chosen against
-# Pure, but for the note's own timestamp: it reads the session and writes
-# nothing, so /compact, debug fold and debug request can all ask the same
-# question and get the same answer.
+# It plans a fold without changing the stored conversation, so /compact,
+# debug fold and debug request can all ask the same question and get the
+# same answer. It reads the session and stamps the note it builds with the
+# current time.
 proc ::featherweight::fold_plan {{force 0}} {
     set messages [current_messages]
     set before [messages_tokens $messages]
@@ -1181,8 +1190,8 @@ proc ::featherweight::fold_plan {{force 0}} {
     }
 
     # A forced fold aims at half of what is there rather than at half the
-    # budget, and never higher than the automatic target -- it cannot leave
-    # the session over a window the automatic rule would have respected.
+    # budget, capped by the automatic target when one exists, so /compact
+    # cannot leave the session over what the automatic rule would respect.
     if {$force} {
         set target [expr {$before / 2}]
         if {$budget > 0} {
@@ -1217,8 +1226,9 @@ proc ::featherweight::fold_plan {{force 0}} {
         }
     }
     if {$cut < 0 && [llength $starts] > 0} {
-        # Even one turn may exceed the target. Keep the latest turn whole rather
-        # than destroying its context or repeatedly folding on every request.
+        # Even one turn may exceed the target. Keep the latest turn whole
+        # rather than destroying its context; the next request may fold
+        # again, if by then there is a later turn to cut before.
         set cut [lindex $starts end]
         set said [user_texts [lrange $messages 1 $cut-1]]
         set note [roll_note $said]
@@ -1258,7 +1268,7 @@ proc ::featherweight::fold_decline {plan} {
             return {the session has no user turn to cut at}
         }
         no-gain {
-            return "keeping the latest turn whole and quoting the user's words verbatim would leave approximately [dict get $plan after] tokens, at least as many as the [dict get $plan before] it has now"
+            return "keeping the latest turn whole and quoting the user's words would leave approximately [dict get $plan after] tokens, at least as many as the [dict get $plan before] it has now"
         }
         default {
             return [dict get $plan why]
@@ -1290,7 +1300,7 @@ proc ::featherweight::compact_context {{force 0}} {
         summary [dict get $plan summary] \
     ]
     set before_count [dict get $plan before_count]
-    debug_log tool "$label: dropped [expr {$cut - 1}] of [expr {$before_count - 1}] messages ([dict get $plan before] -> [dict get $plan after] tokens); user messages kept verbatim"
+    debug_log tool "$label: dropped [expr {$cut - 1}] of [expr {$before_count - 1}] messages ([dict get $plan before] -> [dict get $plan after] tokens); user messages quoted"
     refresh_session
     return 1
 }
@@ -1308,7 +1318,7 @@ proc ::featherweight::prepare_request {} {
     set tools [tools_tokens $json_tools]
     set total [expr {$history + $tools}]
     if {$size > 0 && $total > $size} {
-        error "estimated request is $total tokens, over the configured context_size of $size; start a new session or increase /context-size"
+        error "estimated request is $total tokens, over the configured context_size of $size; start a new session with /session NAME, or raise the limit with /context-size N"
     }
     return [current_messages]
 }
@@ -1335,7 +1345,6 @@ proc ::featherweight::is_parts value {
 }
 
 
-# The MIME type of an image, from its extension.
 proc ::featherweight::image_mime name {
     switch -- [string tolower [file extension $name]] {
         .jpg - .jpeg { return image/jpeg }
@@ -1376,9 +1385,10 @@ proc ::featherweight::json_content parts {
         if {[dict get $part type] eq {image}} {
             set url [image_data_url $part]
             if {$url eq {}} {
-                # The file is gone -- moved on disk, or deleted by a detach
-                # before those stopped deleting. Say so rather than fail the
-                # request: the words around it still go out.
+                # The stored copy could not be read -- moved on disk, or
+                # deleted by a detach before those stopped deleting. Say so
+                # rather than fail the request: the words around it still
+                # go out.
                 debug_log error "attachment is missing: [dict get $part name]"
                 lappend out [::json::write object \
                     type [::json::write string text] \
@@ -1543,10 +1553,11 @@ proc ::featherweight::json_message_uncached message {
 
 # The whole request body: the model to answer, the conversation to answer
 # about, the tools it may call -- and, when the configuration names them, the
-# providers that may serve it. An order of one pins the request to a single
-# provider; an ignore keeps one out while the rest are still chosen between;
-# set together they compose. allow_fallbacks appears only when it is false,
-# since true is OpenRouter's other default.
+# providers that may serve it. An order puts one provider first, an ignore
+# keeps one out while the rest are still chosen between, and the two
+# compose. allow_fallbacks appears only when it is false: an order with
+# fallbacks off pins the request to that provider, and true (the default)
+# is OpenRouter's own default too.
 proc ::featherweight::json_payload {model json_tools messages} {
     variable config
     set json_messages [lmap message $messages {
@@ -1784,7 +1795,7 @@ proc ::featherweight::tool_edit_file arguments {
     set count [expr {$count / [string length $old]}]
 
     if {$count == 0} {
-        return "The search text was not found in \"$path\", so no change was made. It must match the current file contents exactly, character for character, including all whitespace, comments, and docstrings."
+        return "The search text was not found in \"$path\", so no change was made. It must match the current file contents exactly, character for character, including all whitespace, comments, and docstrings. Read the file again and retry: read_file's line numbers are not part of the text."
     }
     if {!$replace_all && $count != 1} {
         return "The text to replace appears $count times in \"$path\", so it is ambiguous and nothing was changed. Include enough surrounding text to match exactly once, or use \"replace_all\": true."
@@ -1816,11 +1827,13 @@ proc ::featherweight::tool_about arguments {
 }
 
 
-# The namespace the run_code tool and /eval evaluate model code in. Its puts
-# and exec shadow the Tcl commands of the same names, so that the output is
-# captured and that no child process is left running without a timeout. This
-# is not a sandbox: model code has the full interpreter and can reach the
-# harness by name.
+# The namespace model code runs in. The run_code tool's code runs there in a
+# worker thread when there is one, or here when there is not; /eval and debug
+# eval always run there, in the harness. Its puts and exec shadow the Tcl
+# commands of the same names, so that the output is captured and that no
+# child process is left running without a timeout. This is not a sandbox:
+# model code has the full interpreter and can reach the harness by name,
+# through ::run_code::harness.
 namespace eval ::run_code {
     variable output {}
     # The default limit on one command, in milliseconds. A command that runs
@@ -2399,12 +2412,12 @@ proc ::featherweight::tool_run_code arguments {
 # FTS5 rather than a regexp: an ephemeral SQLite database in memory indexes
 # the whole record in about ten milliseconds, and models write FTS5.
 
-# The record as search entries, one per message, numbered tN.M by turn: a
-# turn is what a genuine user message starts, and t4.3 is the third entry of
-# the fourth. Markers contribute the summary they carry. Recall's own
-# tool results are left out: they are copies of the record, so a search
-# would find its own previous answers and make a fact look better attested
-# than it is.
+# The record as search entries, one per eligible message, numbered tN.M by
+# turn: a turn is what a genuine user message starts, and t4.3 is the third
+# entry of the fourth. Markers contribute the summary they carry, so a
+# message a fold copied can appear twice. Recall's own tool results are
+# left out: they are copies of the record, so a search would find its own
+# previous answers and make a fact look better attested than it is.
 proc ::featherweight::recall_entries {name} {
     set path [session_path $name]
     if {![file exists $path]} {
@@ -2512,8 +2525,7 @@ proc ::featherweight::recall_in_scope {entry from} {
 
 
 # A message's line, shortened around the query's first mark: a minified file
-# or a long JSON line would otherwise be the whole result.
-# One long line, clipped to keep the match and the words whole: about 600
+# or a long JSON line would otherwise be the whole result -- about 600
 # characters from just before the mark, cut at spaces. A line that fits in
 # 600 is returned as it is.
 proc ::featherweight::recall_clip {line} {
@@ -2598,9 +2610,9 @@ proc ::featherweight::recall_lines {marked context limit id} {
 }
 
 
-# One message whole, as the record holds it: about 400 lines or 40000
-# characters. marked is the message's text with the query's marks in it; the
-# lines carrying one are shown with a >.
+# One message as the record holds it, capped at about 400 lines or 40000
+# characters. marked is the message's text with the query's marks in it;
+# the lines carrying one are shown with a >.
 proc ::featherweight::recall_open {entry marked} {
     set out "[dict get $entry id] \u00b7 turn [dict get $entry turn] \u00b7 [recall_speaker $entry] \u00b7 [recall_time $entry]\n"
     set lines [split [dict get $entry text] \n]
@@ -2655,7 +2667,7 @@ proc ::featherweight::recall_time entry {
 # What every result that shows the record says last: hits read as facts,
 # and they are quotes from the past -- the files are what is true now.
 proc ::featherweight::recall_footer {} {
-    return {recall shows what was said; for what is true now, check the files.}
+    return {recall shows what was said, not what is true now; check the files.}
 }
 
 
@@ -2671,7 +2683,7 @@ proc ::featherweight::recall_open_id {entries id} {
 
 
 # Search the session record. The query is an FTS5 full-text query; a hit is
-# a message, newest first, and its id opens it whole.
+# a message, newest first; its id opens that message.
 proc ::featherweight::tool_recall arguments {
     foreach name {pattern from newest id session} {
         set $name {}
@@ -2680,7 +2692,7 @@ proc ::featherweight::tool_recall arguments {
         }
     }
     if {$pattern eq {} && $id eq {}} {
-        return {Give a "pattern" to search for, or the "id" of a message to see whole.}
+        return {Give a "pattern" to search for, or the "id" of a message to open.}
     }
     if {$from eq {}} {
         set from conversation
@@ -2702,8 +2714,8 @@ proc ::featherweight::tool_recall arguments {
     }
 
     # A hit's id passed as the pattern can only match itself, and ids are
-    # not text in the record: open the message instead. A live session did
-    # exactly this, with an id escaped as a pattern, after being refused.
+    # not text in the record: open the message instead. (A live session did
+    # send an id as a pattern, escaped, after being refused.)
     if {$id eq {} && [regexp {^t([0-9]+)\\?\.([0-9]+)$} $pattern -> turn message]} {
         set id t$turn.$message
         return "[list $pattern] is a message id, not text in the record, so it was opened as id=[list $id].\n[recall_open_id $entries $id]"
@@ -2712,7 +2724,7 @@ proc ::featherweight::tool_recall arguments {
         return [recall_open_id $entries $id]
     }
     if {[catch {package require sqlite3} missing]} {
-        return "The record cannot be searched: $missing"
+        return "The record cannot be searched: $missing. An id passed alone still opens its message."
     }
 
     # The record as an ephemeral index, thrown away when the call is done:
@@ -2812,7 +2824,8 @@ proc ::featherweight::tool_recall arguments {
     if {$shown == 0} {
         # A valid query that finds nothing usually ANDs words that live in
         # different messages. Say which, so the next query loosens instead
-        # of repeating.
+        # of repeating; what is counted below still says where the rest
+        # went.
         append out {No matches outside this conversation. A query is ANDed: words in different messages never match together, so try fewer words}
     } else {
         append out "[expr {$shown < [llength $hits] ? "Showing $shown of [llength $hits] messages" : "[llength $hits] messages"}] outside this conversation, newest first"
@@ -2864,8 +2877,9 @@ proc ::featherweight::tool_recall arguments {
 #
 # The loop a harness is: a request goes out, the response may name tools,
 # each tool runs and its result is appended, and the next request goes out
-# until the answer names none. Failures that another attempt can fix -- a
-# dropped connection, a server asking for patience -- are tried again.
+# until the answer names none. Failures the retry path classifies as worth
+# another attempt -- a dropped connection, a server asking for patience --
+# are tried again, up to the configured limit.
 
 # The answer as we store it: its content, its tool calls, and its reasoning
 # for the record -- the reasoning is never sent back.
@@ -2946,8 +2960,8 @@ proc ::featherweight::apply_message {cleaned} {
         if {!$busy} { return 0 }
         set result [append_message $result]
         ui_tool [dict get $result content] [message_time $result]
-        # A tool can change what the title shows: run_code can cd, and any
-        # tool can change harness state.
+        # A tool can change what the title shows: run_code can cd, and it
+        # can reach harness state; the read-only tools cannot.
         update_window_title
     }
     return $busy
@@ -3249,7 +3263,6 @@ proc ::featherweight::content_display content {
 }
 
 
-# Put text in the conversation, in the style of one of its tags.
 # Whether a view already shows the end of its text: scrolled to the bottom,
 # or too short to scroll. New text is followed only while it does, so a
 # reader in the middle of a view is never pulled down, and each view
@@ -3314,8 +3327,8 @@ proc ::featherweight::ui_assistant {text {time {}}} {
 
 # A tool call's arguments as lines for the conversation: one parameter per
 # line, in the tool's own order, the names padded so the values line up. The
-# padding is spaces -- a Tk text has no tab stops, so a tab would advance to
-# a multiple of the font's space and land anywhere -- and a value that runs
+# padding is spaces -- no tab stops are set for this layout, so a tab would
+# land wherever the widget's tabs say -- and a value that runs
 # over one line goes on its own line beneath the name, not indented: a code
 # block or a path is read as it was written.
 proc ::featherweight::tool_arguments_text {name raw} {
@@ -3458,7 +3471,6 @@ proc ::featherweight::ui_thinking {text {time {}}} {
 }
 
 
-# Open or close one folded reasoning block.
 proc ::featherweight::ui_thinking_toggle n {
     variable W
     variable thinking_open
@@ -3534,9 +3546,11 @@ proc ::featherweight::replay_messages {} {
 
 # --- the debug log ---
 #
-# What the harness did, in its own pane beneath the conversation: every
-# request and response, every tool call and result. Long entries fold to
-# their header and build their body the first time the marker opens them.
+# What the harness did, in its own pane beneath the conversation: requests,
+# responses, and the tool calls it logged. Long entries fold to their
+# header and build their body the first time the marker opens them -- kept
+# in debug_text until then, since a request or a result can be a megabyte
+# and jq's formatting can wait for the click.
 
 # JSON as it is read rather than as it is sent: jq formats it when jq is
 # there, and it is shown as it came when it is not.
@@ -3571,14 +3585,11 @@ proc ::featherweight::debug_log {category text {label {}}} {
             # Something long: show the header and fold the body away the way
             # an HTML details element does. The label names the entry -- the
             # tool a call is for -- so the log stays navigable without
-            # clicking. The marker opens it again.
-            #
-            # The body is not built here: a request or a tool result can be
-            # a megabyte, formatting it with jq costs real time, and the
-            # entry is folded shut anyway. What the entry holds is kept in
-            # debug_text, and debug_toggle builds it the first time the
-            # marker opens it. One empty line carries the body's tag so the
-            # entry has a body to open even before there is text to show.
+            # clicking. The marker opens it again. The body stays in
+            # debug_text until then; debug_toggle builds it on the first
+            # click (see the section above). One empty line carries the
+            # body's tag, so the entry has a body to open before there is
+            # text to show.
             incr debug_entry
             set n $debug_entry
             set debug_open($n) 0
@@ -3645,9 +3656,8 @@ proc ::featherweight::debug_toggle {w n} {
         set marker {[+]}
     } else {
         if {[info exists debug_text($n)]} {
-            # The body was never built. It can be a megabyte and formatting
-            # it for display costs real time, so it is built the first time
-            # anyone asks for it: the entry's one empty line held its place.
+            # The body was never built; it is built here, on the first
+            # click. The entry's one empty line held its place.
             set ranges [$w tag ranges body$n]
             if {[llength $ranges] >= 2} {
                 lassign $ranges start end
@@ -3907,9 +3917,10 @@ proc ::featherweight::refresh_session {} {
 }
 
 
-# Make another session the current one: load it and show it. It writes
-# nothing -- /session saves the choice with save_state, and -s and replay,
-# which share this proc, stay choices for the run.
+# Make another session the current one: load it and show it, seeding an
+# empty one with the system prompt. The selection itself is not saved here
+# -- /session saves it with save_state, and -s and replay, which share this
+# proc, stay choices for the run.
 proc ::featherweight::switch_session name {
     variable config
     variable sessions
@@ -3985,7 +3996,6 @@ proc ::featherweight::handle_slash_command text {
                 debug_log error {usage: /compact}
                 return 1
             }
-            # Folds now, even when the history already fits the context budget.
             compact_context 1
         }
         eval {
@@ -4044,12 +4054,12 @@ proc ::featherweight::handle_slash_command text {
             debug_log tool "detached $count attachment$plural"
         }
         default {
-            debug_log error "unknown command: /$command"
+            debug_log error "unknown command: /$command; the commands are /model, /context-size, /compact, /eval, /session, /attach and /detach"
         }
     }
     # Every command that got this far may have changed what the title shows:
-    # /model the model, /eval the working directory, /session and /compact the
-    # session. The queries above return early because they change nothing.
+    # /model the model, /eval (and any tool) the working directory. The
+    # queries above return early because they change nothing.
     update_window_title
     return 1
 }
@@ -4260,6 +4270,8 @@ proc ::featherweight::build_ui {} {
 # The same state without a window: what a request would be, what a fold
 # would cut, what the sessions hold. Nothing here sends a request; the
 # replay runs one turn from recorded responses against a copied state.
+# What the copy does not cover: the recorded tools run for real, and debug
+# eval runs in the harness and can change what is stored.
 
 proc ::featherweight::usage {} {
     return {Usage: tclsh featherweight.tcl [debug <subcommand> [options]]
@@ -4270,16 +4282,17 @@ With no arguments, the Tk interface starts.
   -m, --model MODEL      start on this model, for this run only
   -s, --session NAME     start on this session, for this run only
 
-Script mode reads state and prints it. It never sends a request; loading
-the state creates missing files the way starting the interface does, and
-only debug eval can change what is stored:
+Debug subcommands do not send a model request. Loading the state creates
+missing files the way starting the interface does. debug eval runs Tcl in
+the harness; a replay copies the state but its recorded tools run for
+real, so replay only recordings you trust:
   debug request [--session name] [--last n] [--replay file] [--keep]
       Print the request that would go out: model, endpoint, message
       history, tool schemas, approximate tokens. --last n lists the last
       n messages instead of printing the whole payload. --replay file
       runs one turn from recorded responses -- one response body per
       line -- against a throwaway copy of the state; the recorded tools
-      still run for real.
+      still run for real, and --keep keeps that copy afterwards.
   debug fold [--force]
       Show what a context fold would cut, without cutting it. --force is
       what /compact does.
@@ -4288,7 +4301,7 @@ only debug eval can change what is stored:
   debug session check
       List the stored sessions, print one, or validate every session
       file, the configuration, and the state. check exits non-zero on
-      a problem.
+      a problem. Loading the state first can seed a missing session.
   debug eval <tcl-code>
       Evaluate Tcl as the run_code tool would and print what it printed
       and what it returned, in the harness's own thread. This one can
@@ -4689,8 +4702,9 @@ proc ::featherweight::session_show {name last} {
 }
 
 
-# Validate the configuration and every session file. Returns how many problems
-# it found; nothing is written.
+# Validate the configuration, the state, and every session file. Returns how
+# many problems it found; this proc writes nothing (the command that calls it
+# has already loaded the state, which can seed a missing session).
 proc ::featherweight::session_check {} {
     variable config
 
@@ -4882,7 +4896,7 @@ proc ::featherweight::script_selftest {options} {
 
 # --- the entry point ---
 #
-# With arguments, script mode; without them, the window.
+# With arguments left after -m and -s, script mode; without them, the window.
 
 # The options the window starts with: -m/--model and -s/--session are the
 # /model and /session its user would otherwise type once it is open. What
@@ -4964,7 +4978,7 @@ proc ::featherweight::main {argv0 argv} {
 
     if {[catch {package require Tk} err]} {
         ::puts stderr "Tk/display unavailable ($err)."
-        ::puts stderr "For a headless run, use: [file tail $argv0] debug --help"
+        ::puts stderr "For a headless run: tclsh [file tail $argv0] --help"
         exit 1
     }
 
@@ -4976,7 +4990,7 @@ proc ::featherweight::main {argv0 argv} {
     if {[catch {build_ui} err]} {
         ::puts stderr "Could not create UI ($err)."
         catch {destroy .}
-        ::puts stderr "For a headless run, use: [file tail $argv0] debug --help"
+        ::puts stderr "For a headless run: tclsh [file tail $argv0] --help"
         exit 1
     }
 

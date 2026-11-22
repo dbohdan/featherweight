@@ -4,7 +4,7 @@
 # `featherweight/config.tcl`, next to the sessions directory -- and edit it there.
 #
 # It is plain Tcl, evaluated once at start in a safe interpreter (without I/O,
-# `exec`, `and `exit`, with a copy of `::env`). Every setting is one `set`,
+# `exec`, and `exit`, with a copy of `::env`). Every setting is one `set`,
 # and the name must be one this file documents; any other names are refused.
 # Unset your temporary variables, like those left behind by a loop.
 #
@@ -38,11 +38,12 @@
 
 ## OpenRouter routing
 
-# Prefer these providers for the model, in this order; one slug is a pin.
+# Prefer these providers for the model, in this order. With
+# provider_fallbacks false, one slug pins the request to that provider.
 # Slugs come from https://openrouter.ai/api/v1/models/<model>/endpoints
 #set provider_order {tenstorrent}
 
-# Or: use every provider except these. Composes with provider_order.
+# Use every provider except these. Composes with provider_order.
 #set provider_ignore {xiaomi}
 
 # With an order: false keeps the pin even when the ordered providers have
@@ -55,7 +56,9 @@
 # labels and the input.
 #set font_size 10
 
-# Keep the debug log after a restart when true.
+# Show non-error debug entries when true; errors are shown either way.
+# Without a window they append to featherweight-debug.log in the project
+# root. The Debug pane itself is not saved.
 #set debug true
 
 # How timestamps are formatted in the log and the session listings, as
