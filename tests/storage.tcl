@@ -166,6 +166,13 @@ fails "a provider list that is not a list is refused" {
 }
 write_config {set provider_fallbacks maybe}
 fails "provider_fallbacks must be true or false" {::featherweight::init_config}
+write_config {set endpoint https://openrouter.ai/v1/chat/completions}
+fails "the site path is refused as an endpoint" {::featherweight::init_config}
+ok "the refusal names the API path to use" {
+    set ::featherweight::loaded {}
+    catch {::featherweight::init_config} ::featherweight::loaded
+    expr {[string first {https://openrouter.ai/api/v1/chat/completions} $::featherweight::loaded] >= 0}
+}
 
 puts "== provider lists compose, one slug cannot be both =="
 write_config {

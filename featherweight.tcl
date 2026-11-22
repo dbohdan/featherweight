@@ -481,6 +481,17 @@ proc ::featherweight::init_config {} {
         error {context_size must be 0 (off) or an integer of at least 4096 tokens}
     }
 
+    # The endpoint must be an API path, not a site page. OpenRouter answers a
+    # request to https://openrouter.ai/v1/chat/completions with an HTML 404:
+    # its API lives under /api/v1. Curl reports 404 as a client error, so the
+    # turn ends with nothing but a page of HTML in Debug. Refuse the bad path
+    # at startup instead, naming the one to use.
+    set endpoint [dict get $config endpoint]
+    if {[string match {https://openrouter.ai/v1/*} $endpoint]
+            || [string match {http://openrouter.ai/v1/*} $endpoint]} {
+        error {endpoint https://openrouter.ai/v1/... is not OpenRouter's API: use https://openrouter.ai/api/v1/chat/completions}
+    }
+
     # How often to send a request again when the network or the server drops
     # it, and how long one request may take.
     set retries [dict get $config retries]
